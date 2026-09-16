@@ -1,0 +1,47 @@
+# ==================== RAHASIA ====================
+# JANGAN PERNAH upload file ini ke GitHub!
+.env
+.env.*
+!.env.example
+
+# ==================== DATABASE ====================
+# File SQLite (WAL mode bikin ada 2 file tambahan)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# ==================== PYTHON ====================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual Environment
+venv/
+env/
+ENV/
+.venv/
+.conda/
+
+# ==================== IDE / EDITOR ====================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ==================== OS ====================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ==================== LOGS ====================
+*.log
+logs/
