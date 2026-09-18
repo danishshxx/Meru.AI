@@ -1,1 +1,3 @@
-"""Repository layer: pure data access, NO business logic."""
+"""
+Repository layer: pure data access, NO business logic.
+"""

@@ -1,119 +1,97 @@
 """
-Script simulasi chat di terminal.
-Tujuan: menguji logic AI (Gemini) + Database (SQLite) tanpa aiogram.
+Manual CLI sanity check Meru.ai.
+Verifikasi cepat wallet, billing, dan session flow.
 
-Cara pakai:
-    python test_cli.py
+Jalankan: python test_cli.py
 """
+import sys
+from pathlib import Path
 
-import uuid
-import logging
+sys.path.insert(0, str(Path(__file__).parent))
 
-from dotenv import load_dotenv
+from app.core.config import settings
+from app.core.logger import get_logger
+from app.database.schema import init_db
+from app.services import billing_service, session_service, user_service, wallet_service
 
-# Muat .env lebih awal
-load_dotenv()
-
-# Setup logging minimal biar kelihatan kalau ada error DB
-logging.basicConfig(
-    level=logging.WARNING,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-)
-
-# Import internal
-from database.db_core import init_db
-from database.db_queries import get_user, add_user, update_saldo
-from services.ai_gemini import generate_answer
+logger = get_logger(__name__)
 
 
-# System instruction per mode (sederhana dulu)
-SYSTEM_PROMPTS = {
-    "general": "Kamu adalah asisten AI ramah yang menjawab dengan singkat dan jelas.",
-    "coding":  "Kamu adalah senior programmer. Jawab dengan contoh kode yang rapi.",
-    "research": "Kamu adalah peneliti. Jawab dengan referensi/penjelasan mendalam.",
-}
+def sep(title: str = "") -> None:
+    print(f"\n{'=' * 60}")
+    if title:
+        print(f"  {title}")
+        print("=" * 60)
 
 
 def main() -> None:
-    # 1. Pastikan tabel sudah dibuat
+    print("Meru.ai — CLI Sanity Check")
+    print(f"DB path: {settings.DB_PATH}")
+
+    sep("INIT DB")
     init_db()
 
-    # 2. Minta ID Telegram (bebas, buat simulasi)
-    raw_id = input("Masukkan ID Telegram (angka, mis. 123456): ").strip()
-    try:
-        telegram_id = int(raw_id)
-    except ValueError:
-        print("❌ ID harus berupa angka. Keluar.")
-        return
+    discord_id = "cli_demo_001"
 
-    # 3. Cek & daftarkan user jika belum ada
-    user = get_user(telegram_id)
-    if user is None:
-        session_id = str(uuid.uuid4())
-        add_user(telegram_id=telegram_id, username="cli_user", session_id=session_id)
-        print(f"✅ User baru terdaftar: {telegram_id} (saldo: 15 koin)")
-        user = get_user(telegram_id)
-    else:
-        print(
-            f"👋 Selamat datang kembali, {telegram_id}! "
-            f"Saldo: {user['saldo_koin']} koin | Mode: {user['active_mode']}"
-        )
+    sep("1. REGISTER USER")
+    r = user_service.register_user(discord_id, "demo_user")
+    print(f"   ok={r.ok} code={r.code} msg={r.message}")
+    if r.ok:
+        print(f"   data={r.data}")
 
-    # History percakapan (in-memory, untuk sesi CLI ini)
-    history = []
-    system_instruction = SYSTEM_PROMPTS.get(user["active_mode"], SYSTEM_PROMPTS["general"])
+    sep("2. GET BALANCE")
+    r = wallet_service.get_balance(discord_id)
+    print(f"   ok={r.ok} code={r.code} balance={r.data['balance'] if r.ok else '-'}")
 
-    print("\n💬 Ketik pesanmu. Ketik 'exit' atau 'quit' untuk keluar.\n")
+    sep("3. TOPUP +50")
+    r = wallet_service.topup(discord_id, 50, reference_id="cli_topup_001")
+    print(f"   ok={r.ok} code={r.code} new_balance={r.data['balance'] if r.ok else '-'}")
 
-    # 4. Loop chat
-    while True:
-        try:
-            # Refresh user dari DB tiap iterasi (biar saldo akurat)
-            user = get_user(telegram_id)
-            if user is None:
-                print("❌ User tiba-tiba hilang dari DB. Keluar.")
-                break
+    sep("4. IDEMPOTENT TOPUP (ref sama)")
+    r = wallet_service.topup(discord_id, 50, reference_id="cli_topup_001")
+    print(f"   ok={r.ok} code={r.code} balance={r.data['balance'] if r.ok else '-'}")
+    print("   → expected: already_processed, balance TIDAK bertambah")
 
-            # Cek saldo
-            if user["saldo_koin"] <= 0:
-                print("🪙 Koin habis bang! (Di Telegram: /topup dulu yak.)")
-                break
+    sep("5. RESERVE (coding, 2 credit)")
+    r = billing_service.reserve(discord_id, mode="coding", request_id="cli_req_001")
+    print(f"   ok={r.ok} code={r.code} balance={r.data['balance'] if r.ok else '-'}")
 
-            prompt = input("Kamu > ").strip()
-            if not prompt:
-                continue
-            if prompt.lower() in ("exit", "quit"):
-                print("👋 Sampai jumpa!")
-                break
+    sep("6. SETTLE")
+    r = billing_service.settle("cli_req_001", model="dummy", input_tokens=100, output_tokens=50)
+    print(f"   ok={r.ok} code={r.code}")
 
-            print("⏳ AI sedang berpikir...\n")
+    sep("7. RESERVE (research, 3 credit)")
+    r = billing_service.reserve(discord_id, mode="research", request_id="cli_req_002")
+    print(f"   ok={r.ok} code={r.code} balance={r.data['balance'] if r.ok else '-'}")
 
-            # Panggil AI
-            answer = generate_answer(
-                prompt=prompt,
-                history=history,
-                system_instruction=system_instruction,
-            )
+    sep("8. REFUND")
+    r = billing_service.refund("cli_req_002", reason="simulated failure")
+    print(f"   ok={r.ok} code={r.code} balance={r.data['balance'] if r.ok else '-'}")
 
-            print(f"🤖 AI > {answer}\n")
+    sep("9. SESSION CREATE")
+    r = session_service.get_or_create_active_session(discord_id, mode="coding")
+    print(f"   ok={r.ok} code={r.code} data={r.data}")
 
-            # Update history untuk konteks berikutnya
-            history.append({"role": "user", "parts": [prompt]})
-            history.append({"role": "model", "parts": [answer]})
+    sep("10. CLEAR SESSION")
+    r = session_service.clear_session(discord_id)
+    print(f"   ok={r.ok} code={r.code}")
 
-            # Potong 1 koin
-            update_saldo(telegram_id, -1)
+    sep("11. AUDIT BALANCE (invariant)")
+    r = wallet_service.audit_balance(discord_id)
+    print(f"   wallet_balance={r.data['wallet_balance']}")
+    print(f"   ledger_sum    ={r.data['ledger_sum']}")
+    print(f"   consistent    ={r.data['consistent']}")
+    print("   → expected: consistent=True")
 
-            # Tampilkan sisa saldo
-            user = get_user(telegram_id)
-            print(f"--- Sisa koin: {user['saldo_koin']} ---\n")
+    sep("12. HISTORY (5 terakhir)")
+    r = wallet_service.get_history(discord_id, limit=5)
+    if r.ok:
+        for tx in r.data["transactions"]:
+            sign = "+" if tx["amount"] > 0 else ""
+            print(f"   [{tx['type']:10}] {sign}{tx['amount']:5} | {tx['description'][:40]}")
 
-        except KeyboardInterrupt:
-            print("\n👋 Dihentikan oleh user.")
-            break
-        except Exception as e:
-            print(f"❌ Error tak terduga: {e}")
-            continue
+    sep("SELESAI")
+    print("✅ Kalau semua code success/already_processed & consistent=True, Sprint 1 siap closed.")
 
 
 if __name__ == "__main__":
