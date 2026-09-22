@@ -10,9 +10,7 @@ from typing import Optional
 class AIResponse:
     """
     Response internal AI layer.
-
     BUKAN pengganti ServiceResult — ServiceResult tetap kontrak service layer.
-    AIResponse hanya untuk komunikasi antar-modul di dalam app/ai/.
     """
     content: str
     model: str
@@ -54,7 +52,10 @@ class AIClient(ABC):
     Interface provider-agnostic.
 
     Implementasi konkret: OpenRouterClient (client.py).
-    Nanti bisa ditambah: OpenAICompatibleClient, AnthropicClient, dll.
+
+    Catatan signature:
+    - `max_output_tokens` & `temperature` default None → adapter resolve
+      dari settings. Ini memisahkan caller dari detail config global.
     """
 
     @abstractmethod
@@ -63,8 +64,8 @@ class AIClient(ABC):
         system_prompt: str,
         user_prompt: str,
         model: str,
-        max_output_tokens: int = 2048,
-        temperature: float = 0.7,
+        max_output_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
     ) -> AIResponse:
         """
         Kirim prompt ke provider, return AIResponse.
