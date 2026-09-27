@@ -17,7 +17,10 @@ class Settings:
         self.LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO").upper()
 
         # ==================== DISCORD (Sprint 3) ====================
-        self.DISCORD_TOKEN: str = os.getenv("DISCORD_TOKEN", "")
+        self.MERU_DISCORD_TOKEN: str = (
+            os.getenv("MERU_DISCORD_TOKEN", "").strip()
+            or os.getenv("DISCORD_TOKEN", "").strip()
+        )
         self.ADMIN_GUILD_ID: str = os.getenv("ADMIN_GUILD_ID", "")
         self.ADMIN_DISCORD_ID: str = os.getenv("ADMIN_DISCORD_ID", "")
 
