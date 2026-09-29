@@ -43,6 +43,7 @@ class MeruBot(commands.Bot):
             # Ini juga bikin bot.commands kosong saat fresh instance.
             help_command=None,
         )
+        self._commands_synced = False
 
     # ------------------------------------------------------------
     # LIFECYCLE HOOKS
@@ -50,9 +51,11 @@ class MeruBot(commands.Bot):
     async def setup_hook(self) -> None:
         """
         Dipanggil discord.py SEBELUM login.
-        Aman untuk logging — JANGAN pernah log token.
+        Register command cogs (offline-safe, no network).
         """
-        logger.info("MeruBot setup_hook — siap login ke Discord.")
+        from app.bot.commands.start import StartCommand
+        await self.add_cog(StartCommand(self))
+        logger.info("MeruBot setup_hook — command cogs loaded.")
 
     async def on_ready(self) -> None:
         """Dipanggil saat bot fully connected & siap menerima event."""
@@ -64,6 +67,15 @@ class MeruBot(commands.Bot):
             f"MeruBot ready: {user} (id={user.id}) "
             f"di {len(self.guilds)} guild."
         )
+
+        # Sync slash commands sekali per proses (hindari spam Discord API).
+        if not self._commands_synced:
+            try:
+                synced = await self.tree.sync()
+                logger.info(f"Synced {len(synced)} slash command(s).")
+                self._commands_synced = True
+            except Exception as e:
+                logger.warning(f"Slash command sync failed: {type(e).__name__}")
 
     async def on_disconnect(self) -> None:
         logger.info("MeruBot terputus dari Discord.")
