@@ -54,7 +54,10 @@ class MeruBot(commands.Bot):
         Register command cogs (offline-safe, no network).
         """
         from app.bot.commands.start import StartCommand
+        from app.bot.commands.balance import BalanceCommand
+
         await self.add_cog(StartCommand(self))
+        await self.add_cog(BalanceCommand(self))
         logger.info("MeruBot setup_hook — command cogs loaded.")
 
     async def on_ready(self) -> None:

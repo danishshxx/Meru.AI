@@ -192,7 +192,7 @@ def test_error_code_no_internal_leak():
 # COMMAND REGISTRATION
 # ============================================================
 def test_start_command_registered_after_setup_hook():
-    """Setelah setup_hook, tree hanya punya /start."""
+    """Setelah setup_hook, tree punya /start dan /balance (command lain menyusul)."""
     from app.bot.client import create_bot
 
     bot = create_bot()
@@ -200,7 +200,9 @@ def test_start_command_registered_after_setup_hook():
 
     names = sorted(c.name for c in bot.tree.get_commands())
     assert "start" in names
-    assert names == ["start"], f"Unexpected commands registered: {names}"
+    assert "balance" in names
+    # Hanya 2 command — tidak ada yang nyasar
+    assert names == ["balance", "start"], f"Unexpected commands registered: {names}"
 
 
 def test_cog_class_exists():
