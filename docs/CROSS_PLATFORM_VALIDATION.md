@@ -8,17 +8,18 @@ looks portable.
 
 | Area | Windows | macOS |
 |---|---|---|
-| Clean venv + `pip install -e ".[dev]"` | Validated locally | Pending CI |
-| Full pytest suite | Validated locally | Pending CI |
-| `meru --help` | Validated locally | Pending CI |
-| `python -m meru --help` | Validated locally | Pending CI |
-| `meru doctor` | Validated locally | Pending CI |
-| Real provider E2E (`opencode`) | Validated locally | Pending CI |
+| Clean venv + `pip install -e ".[dev]"` | Validated locally + CI | Validated through CI |
+| Full pytest suite | Validated locally + CI | Validated through CI |
+| `meru --help` | Validated locally + CI | Validated through CI |
+| `python -m meru --help` | Validated locally + CI | Validated through CI |
+| `meru doctor` | Validated locally + CI | Validated through CI |
+| Real provider E2E (`opencode`) | Validated locally | Not run in CI (manual alpha step) |
 | CI job defined | Yes | Yes |
 
-**macOS must not be described as fully validated until a real macOS GitHub
-Actions run succeeds.** The workflow is configured but has not been run in this
-environment.
+The macOS rows above are backed by a successful GitHub Actions run on
+2026-12-03: <https://github.com/danishshxx/Meru.AI/actions/runs/47153871129>.
+Provider authentication and a real agent E2E were not exercised in CI because no
+provider credentials are supplied to automated tests.
 
 ## Windows validation (executed)
 
@@ -141,12 +142,27 @@ print("hello from Meru")
 The report was written to `<temp-repo>/.meru/last_report.md` and
 `<temp-repo>/.meru/last_report.json`.
 
-## macOS validation (pending)
+## macOS validation (executed through CI)
 
-Not executed locally. The implementation environment is Windows only.
+macOS was not available locally; validation ran on GitHub Actions.
 
-The CI workflow `.github/workflows/ci.yml` defines `macos-latest` jobs with Python
-3.11 and 3.12 that run:
+Workflow run:
+
+- URL: <https://github.com/danishshxx/Meru.AI/actions/runs/47153871129>
+- Branch: `alpha/friend-testing-2026-12-03`
+- Commit: `8549c23`
+- Result: **success**
+
+Per-job results:
+
+| Job | Result | Tests |
+|---|---|---|
+| `macos-latest / Python 3.11` | success | `306 passed, 1 warning in 5.65s` |
+| `macos-latest / Python 3.12` | success | `306 passed, 1 warning in 5.22s` |
+| `windows-latest / Python 3.11` | success | `306 passed, 1 warning in 29.26s` |
+| `windows-latest / Python 3.12` | success | `306 passed, 1 warning in 29.66s` |
+
+Each macOS job completed:
 
 1. `python -m pip install -e ".[dev]"`
 2. `meru --help`
@@ -154,21 +170,13 @@ The CI workflow `.github/workflows/ci.yml` defines `macos-latest` jobs with Pyth
 4. `python -m pytest -q`
 5. `meru doctor --json`
 
-Until that workflow runs successfully on GitHub Actions, macOS status is
-**pending verification**, not validated.
+The first CI run (commit `6728f63`) failed on both operating systems because Git
+tracked `app/services/wallet_Service.py` while imports used lowercase
+`wallet_service`. The file was renamed to `wallet_service.py` in commit
+`8549c23`, and the rerun passed on all four jobs.
 
-Status as of 2026-12-03:
-
-- The workflow file exists only in the uncommitted working tree.
-- Remote `main` is still at `ba4d9e9`, so no workflow run for this configuration
-  can exist yet.
-- GitHub CLI (`gh`) is not installed in this environment, and pushing is outside
-  this task's approval.
-- Workflow page to check after pushing:
-  <https://github.com/danishshxx/Meru.AI/actions/workflows/ci.yml>
-
-The first real macOS result must be recorded here before macOS is called
-validated.
+macOS provider authentication and a real agent E2E were **not** run in CI. Those
+remain manual alpha-testing steps.
 
 ## CI workflow
 
@@ -201,7 +209,9 @@ runs are a manual tester step.
 
 ## Known platform-specific issues
 
-1. **macOS is unverified at runtime.** CI must pass before claiming support.
+1. **macOS provider E2E was not run in CI.** Install, CLI, tests, and doctor are
+   validated on macOS; a real authenticated agent run is still a manual alpha
+   step.
 2. **Windows npm shims** truncate multi-line argv values; Meru avoids this by
    sending prompts over stdin. This was verified on Windows only.
 3. **Copilot auth status** cannot be detected safely; `doctor` reports
@@ -213,7 +223,7 @@ runs are a manual tester step.
 
 ## Remaining limitations
 
-- No macOS runtime validation yet.
+- No macOS provider E2E yet (CI validates install/CLI/tests/doctor only).
 - No OS-level sandbox or network isolation.
 - No adapters for providers other than OpenCode and GitHub Copilot CLI.
 - Verification depends on the target repository having a runnable test command

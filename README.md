@@ -29,14 +29,15 @@ This repository contains **two systems that coexist**:
 |---|---|---|
 | Original Meru.ai application (Discord bot, billing, SQLite, AI router) | `app/` | Preserved, existing tests pass; not the current external-testing focus |
 | Local coding-agent orchestrator CLI | `meru/` | POC under external testing |
-| Tests | `tests/` (orchestrator tests in `tests/orchestrator/`) | Passing locally on Windows; macOS pending CI confirmation |
+| Tests | `tests/` (orchestrator tests in `tests/orchestrator/`) | Passing on Windows locally and on Windows/macOS CI |
 | Historical code | `legacy/` | Reference only; not part of the supported runtime |
 
 - **Windows:** installation, CLI, diagnostics, tests, and a real OpenCode
   end-to-end run were validated locally.
-- **macOS:** commands are documented and a Windows/macOS CI workflow exists, but
-  macOS runtime support is **pending an actual successful macOS CI run**. Do not
-  treat macOS as fully validated yet.
+- **macOS:** installation, CLI entry points, diagnostics, and the full test
+  suite were validated by the Windows/macOS GitHub Actions matrix. A real
+  provider end-to-end run has been validated on Windows only; run it on macOS as
+  part of alpha testing.
 - **No OS sandbox:** the orchestrator constrains agent tool permissions but does
   not sandbox the process. Read [`docs/SECURITY.md`](docs/SECURITY.md).
 
@@ -474,8 +475,8 @@ Meru.ai mengikuti beberapa prinsip utama selama development:
 Current release: v0.1.0
 Application:     Original app preserved; existing test suite passes
 Orchestrator:    POC under external testing (OpenCode + Copilot adapters)
-Windows:         Validated locally
-macOS:           Pending an actual successful CI run
+Windows:         Validated locally + CI
+macOS:           Validated through CI (install, CLI, tests, doctor)
 ```
 
 ---
