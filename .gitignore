@@ -45,3 +45,7 @@ desktop.ini
 # ==================== LOGS ====================
 *.log
 logs/
+
+# ==================== MERU LOCAL ORCHESTRATOR ====================
+# Generated repo maps, plans, prompts and execution reports.
+.meru/

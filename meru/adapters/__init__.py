@@ -1,0 +1,1 @@
+"""Verified coding-agent adapters."""

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meru-orchestrator"
+version = "0.1.0"
+description = "Meru.ai local coding-agent orchestrator and original Meru.ai application"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "LicenseRef-Proprietary"
+authors = [{ name = "Meru.ai" }]
+dependencies = [
+    # Runtime dependencies of the original Meru.ai application in `app/`.
+    # The `meru/` orchestrator package itself uses only the Python standard
+    # library and does not require any provider SDK.
+    "discord.py>=2.3",
+    "python-dotenv>=1.0",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.scripts]
+meru = "meru.cli:main"
+
+[tool.setuptools.packages.find]
+# Only the orchestrator is packaged. The original app is run from the source
+# tree and is intentionally not installed as a distributable package.
+include = ["meru*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

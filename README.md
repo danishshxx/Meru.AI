@@ -8,16 +8,41 @@
   **Powerful AI when you need it. Pay only for what you use.**
 
   <p>
-    <img src="https://img.shields.io/badge/Status-Sprint%201%20Complete-success?style=for-the-badge" alt="Sprint 1 Complete" />
-    <img src="https://img.shields.io/badge/Version-v0.1.0--sprint1-blue?style=for-the-badge" alt="Version" />
+    <img src="https://img.shields.io/badge/Status-External%20POC%20Testing-orange?style=for-the-badge" alt="External POC Testing" />
+    <img src="https://img.shields.io/badge/Version-v0.1.0-blue?style=for-the-badge" alt="Version" />
     <img src="https://img.shields.io/badge/Python-3.10%2B-yellow?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
-    <img src="https://img.shields.io/badge/Tests-55%2F55%20PASS-success?style=for-the-badge&logo=pytest&logoColor=white" alt="Tests" />
+    <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS-lightgrey?style=for-the-badge" alt="Platforms" />
   </p>
 
   <p>
     <b>Coding</b> · <b>Research</b> · <b>Academic</b>
   </p>
 </div>
+
+---
+
+## 📦 Repository status (read this first)
+
+This repository contains **two systems that coexist**:
+
+| Area | Path | Status |
+|---|---|---|
+| Original Meru.ai application (Discord bot, billing, SQLite, AI router) | `app/` | Preserved, existing tests pass; not the current external-testing focus |
+| Local coding-agent orchestrator CLI | `meru/` | POC under external testing |
+| Tests | `tests/` (orchestrator tests in `tests/orchestrator/`) | Passing locally on Windows; macOS pending CI confirmation |
+| Historical code | `legacy/` | Reference only; not part of the supported runtime |
+
+- **Windows:** installation, CLI, diagnostics, tests, and a real OpenCode
+  end-to-end run were validated locally.
+- **macOS:** commands are documented and a Windows/macOS CI workflow exists, but
+  macOS runtime support is **pending an actual successful macOS CI run**. Do not
+  treat macOS as fully validated yet.
+- **No OS sandbox:** the orchestrator constrains agent tool permissions but does
+  not sandbox the process. Read [`docs/SECURITY.md`](docs/SECURITY.md).
+
+New testers should start with
+[`docs/FRIEND_TEST_GUIDE.md`](docs/FRIEND_TEST_GUIDE.md). Installation details are
+in [`docs/SETUP.md`](docs/SETUP.md).
 
 ---
 
@@ -321,36 +346,24 @@ Tujuannya untuk mencegah double charge, double refund, dan double top-up.
 
 ## 🧪 Testing
 
-Sprint 1 ditutup dengan:
-
-```text
-55 / 55 pytest PASS
-```
-
-Coverage mencakup:
-
-- User service
-- Wallet service
-- Billing service
-- Session service
-- Usage service
-- Idempotency
-- Insufficient balance
-- Invalid state
-- Financial invariant
-- Atomic operations
-
-Menjalankan test:
+The repository test suite covers the original application and the orchestrator.
 
 ```bash
-pytest
+python -m pytest -q
 ```
 
-Manual sanity check:
+`pytest` collects from `tests/` (configured in `pyproject.toml`). Orchestrator
+tests use fake adapters, so the suite passes without an external coding-agent CLI
+or provider credentials.
+
+Manual sanity check for the original application:
 
 ```bash
 python test_cli.py
 ```
+
+Current local result (Windows, Python 3.11.15): see
+[`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md).
 
 ---
 
@@ -458,11 +471,153 @@ Meru.ai mengikuti beberapa prinsip utama selama development:
 ## 👨‍💻 Development Status
 
 ```text
-Current release: v0.1.0-sprint1
-Status:          Sprint 1 CLOSED ✅
-Tests:           55/55 PASS ✅
-Next milestone: Sprint 2 — AI Layer + OpenRouter 🚀
+Current release: v0.1.0
+Application:     Original app preserved; existing test suite passes
+Orchestrator:    POC under external testing (OpenCode + Copilot adapters)
+Windows:         Validated locally
+macOS:           Pending an actual successful CI run
 ```
+
+---
+
+## 🧭 Local Coding-Agent Orchestrator (POC)
+
+Di samping aplikasi Meru.ai, repository ini berisi POC **local-first coding-agent
+orchestrator** di package `meru/`. Orchestrator ini mengoordinasikan CLI coding
+agent yang sudah terpasang di mesin (bukan agent bawaan atau tiruan).
+
+Fitur utama:
+
+- Deteksi agent yang benar-benar terpasang dan terverifikasi.
+- Planner deterministik yang jujur (tidak memanggil model AI untuk planning).
+- Eksekusi di Git worktree terisolasi secara default.
+- Approval eksplisit sebelum eksekusi.
+- Verifikasi dari exit code command nyata, dengan maksimal 2 retry.
+- Laporan Markdown/JSON di `.meru/`.
+- Batas workspace, exclusion secret, environment filtering, timeout, dan output limit.
+
+### Installation
+
+```bash
+# Windows PowerShell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+
+# macOS Terminal
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+```
+
+Full prerequisites and troubleshooting:
+[`docs/SETUP.md`](docs/SETUP.md).
+
+### Quick start
+
+```bash
+# from the repository root
+meru doctor
+meru init
+meru scan
+meru plan "Create a small CLI command"
+meru build "Create a small CLI command"   # needs an installed provider
+meru report
+
+# equivalent fallback if the console script is not on PATH
+python -m meru doctor
+```
+
+`doctor`, `init`, `scan`, `plan`, and `report` work without a provider.
+`build` requires OpenCode or GitHub Copilot CLI, installed and authenticated by
+the tester using the provider's official instructions. Meru does not bundle
+credentials or proxy an account.
+
+`build` meminta approval interaktif. Gunakan `--yes` hanya setelah meninjau plan,
+dan `--no-worktree` hanya jika memang ingin mengeksekusi di checkout saat ini
+(checkout kotor akan diblokir kecuali `--allow-dirty`).
+
+### Commands
+
+| Command | Purpose |
+|---|---|
+| `meru doctor` | Inspect Python, OS, Git, agents, auth, and verification commands |
+| `meru init` | Create `.meru/config.json` and repository metadata |
+| `meru scan` | Generate `.meru/REPO_MAP.md` |
+| `meru plan "<task>"` | Generate a deterministic plan without modifying source |
+| `meru build "<task>"` | Plan, approve, execute, verify, retry, and report |
+| `meru report [--run ID]` | Show the latest or a specific run report |
+
+### Configuration
+
+`.meru/config.json` (created by `meru init`):
+
+```json
+{
+  "use_worktree": true,
+  "allow_agent_shell": false,
+  "max_retries": 2,
+  "agent_timeout_seconds": 900,
+  "verification_commands": [
+    ["python", "-m", "pytest", "-q"]
+  ]
+}
+```
+
+Verification commands must be argument arrays, not shell strings. When no
+verification command is available, the run is reported as `success_unverified`,
+never as a verified success.
+
+### Capabilities and status
+
+| Capability | Status |
+|---|---|
+| `doctor`, `init`, `scan`, `plan`, `build`, `report` | Implemented |
+| Verified OpenCode adapter | Implemented, locally tested |
+| Verified GitHub Copilot CLI adapter | Implemented, locally tested |
+| Deterministic planning | Implemented (no AI planning model) |
+| Isolated Git worktree execution | Implemented, default |
+| Verification from real exit codes | Implemented |
+| Bounded retries (max 2) | Implemented |
+| Markdown/JSON reports in `.meru/` | Implemented |
+| Workspace/secret/environment controls | Implemented, adapter-level |
+| OS sandbox / network isolation | **Not implemented** |
+| New providers, multi-agent, GUI, cloud | **Not implemented** |
+
+### Verified agents
+
+Only CLIs whose non-interactive mode was probed locally get an adapter:
+
+| Agent | Status |
+|---|---|
+| OpenCode `v2.3.0` | verified (`run --standalone --agent meru --format json`) |
+| GitHub Copilot CLI `1.0.108` | verified (non-interactive mode with stdin prompt) |
+
+Other installed CLIs are shown by `meru doctor` as “no verified adapter” and
+cannot be selected.
+
+### Security notes
+
+- Default `allow_agent_shell=false`: shell is denied by the adapter.
+- Web tools, external directories, subagents, and secret paths are denied.
+- Prompts are sent over stdin to avoid Windows `.cmd` argument truncation.
+- Agent processes are **not** OS-sandboxed; see the limitations document.
+- Use a disposable Git repository without secrets.
+- Review the isolated worktree/branch and report before merging.
+
+Read more:
+
+- [`docs/SETUP.md`](docs/SETUP.md) — Windows/macOS installation
+- [`docs/FRIEND_TEST_GUIDE.md`](docs/FRIEND_TEST_GUIDE.md) — shortest tester workflow
+- [`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md) — what was actually validated
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- [`docs/SECURITY.md`](docs/SECURITY.md)
+- [`docs/POC_RESULTS.md`](docs/POC_RESULTS.md)
+
+Test status and exact commands are recorded in
+[`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md).
 
 ---
 
