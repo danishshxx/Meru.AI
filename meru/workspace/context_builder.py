@@ -9,6 +9,7 @@ from typing import Iterable
 from meru.config import MeruConfig
 from meru.core.models import ContextBundle, ScanResult
 from meru.workspace.protection import Workspace, is_secret_file, looks_binary
+from meru.workspace.secret_content import scan_text
 
 _STOPWORDS = {
     "the",
@@ -57,19 +58,23 @@ def _tokens(text: str) -> set[str]:
     return {word for word in words if word not in _STOPWORDS}
 
 
-def _read_excerpt(workspace: Workspace, rel: str, max_bytes: int) -> str:
+def _read_excerpt(workspace: Workspace, rel: str, max_bytes: int) -> tuple[str, list[str]]:
     path = workspace.ensure_not_secret(rel)
     if not path.is_file() or looks_binary(path):
-        return ""
+        return "", []
     try:
         with path.open("rb") as handle:
             raw = handle.read(max_bytes + 1)
     except OSError:
-        return ""
+        return "", []
     text = raw[:max_bytes].decode("utf-8", errors="replace")
     if len(raw) > max_bytes:
         text += "\n... [file excerpt truncated by Meru]"
-    return text
+    return text, scan_text(text)
+
+
+def _secret_note(rel: str, categories: list[str]) -> str:
+    return f"Excluded from context: {rel} (contains {', '.join(categories)})."
 
 
 def _score_file(rel: str, request_tokens: set[str], scan: ScanResult, content: str) -> int:
@@ -120,8 +125,12 @@ def build_context(
         if is_secret_file(rel) or item.binary:
             continue
         content = ""
+        categories: list[str] = []
         if item.kind in {"source", "test", "manifest", "doc", "config"}:
-            content = _read_excerpt(workspace, rel, _SCORE_READ_BYTES)
+            content, categories = _read_excerpt(workspace, rel, _SCORE_READ_BYTES)
+        if categories:
+            notes.append(_secret_note(rel, categories))
+            continue
         score = _score_file(rel, request_tokens, scan, content)
         if rel in preferred:
             score += 100
@@ -140,7 +149,10 @@ def build_context(
         if len(selected) >= 40:
             notes.append("Context file count capped at 40.")
             break
-        content = _read_excerpt(workspace, rel, min(config.max_file_bytes, _MAX_FILE_EXCERPT))
+        content, categories = _read_excerpt(workspace, rel, min(config.max_file_bytes, _MAX_FILE_EXCERPT))
+        if categories:
+            notes.append(_secret_note(rel, categories))
+            continue
         if not content:
             continue
         rendered = _render_file(rel, content, config.max_context_chars)

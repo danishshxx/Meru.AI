@@ -10,6 +10,7 @@ TIMEOUT = "timeout"
 POLICY_VIOLATION = "policy_violation"
 BUDGET_EXCEEDED = "budget_exceeded"
 AGENT_MISSING = "agent_missing"
+RATE_LIMITED = "rate_limited"
 
 _RETRYABLE = {AGENT_ERROR, VERIFICATION_FAILED}
 

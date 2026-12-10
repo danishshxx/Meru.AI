@@ -1,5 +1,9 @@
 # Friend Testing Guide
 
+> **New canonical guide:** [`FRIEND_TESTING.md`](FRIEND_TESTING.md) is the short,
+> up-to-date 11-step tester workflow. This longer document is kept for extra
+> background.
+
 This guide is for someone who has never worked on Meru.ai. Follow it top to
 bottom. The first workflow should take a few minutes and only touches a
 disposable Git repository.

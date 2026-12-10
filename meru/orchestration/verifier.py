@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable, Optional
 
 from meru.config import MeruConfig
 from meru.core.models import ScanResult, VerificationCommand, VerificationResult
@@ -123,6 +124,7 @@ def run_verification(
     *,
     timeout_seconds: float = 300.0,
     redactor: SecretRedactor | None = None,
+    on_output: Optional[Callable[[str, str], None]] = None,
 ) -> VerificationResult:
     if not commands:
         return VerificationResult(
@@ -142,6 +144,7 @@ def run_verification(
             workspace.root,
             timeout=timeout_seconds,
             execution_id=f"verify-{command.description}",
+            on_output=on_output,
         )
         results.append(result)
         if result.error:

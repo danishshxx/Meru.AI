@@ -36,20 +36,29 @@ meru/
 │   └── registry.py             # detection, selection, unsupported agents
 ├── core/
 │   ├── models.py               # serializable dataclasses
+│   ├── events.py               # structured progress events
 │   ├── exceptions.py
 │   ├── logger.py
-│   └── redaction.py            # secret redaction for logs/reports
+│   └── redaction.py            # secret redaction for logs/reports/streams
 ├── orchestration/
-│   ├── orchestrator.py         # end-to-end run flow
-│   ├── executor.py             # SubprocessRunner + filtered environment
+│   ├── orchestrator.py         # end-to-end run flow + event emission
+│   ├── executor.py             # streaming SubprocessRunner + filtered environment
 │   ├── planner.py              # deterministic planner + plan validation
 │   ├── verifier.py             # verification detection and execution
+│   ├── rate_limit.py           # HTTP 429/quota detection (no auto retry)
 │   └── retry_policy.py         # failure classification and retry limits
 ├── reporting/
-│   └── report_generator.py     # Markdown + JSON reports
+│   └── report_generator.py     # Markdown + JSON reports (redacted)
+├── ui/
+│   ├── console.py              # colours, TTY/NO_COLOR, ASCII fallback, glyphs
+│   ├── launcher.py             # interactive home screen + slash commands
+│   ├── live.py                 # 1-line spinner + [MM:SS] clock
+│   ├── activity.py             # agent chunk -> short activity summary
+│   └── summary.py              # final RESULT/DURATION/... summary
 └── workspace/
     ├── scanner.py              # bounded repository scan
     ├── context_builder.py      # task-relevant, size-limited context
+    ├── secret_content.py       # content-based secret detection
     ├── protection.py           # workspace boundary, secret policy, snapshots
     └── git_utils.py            # read-only Git helpers, worktree creation
 ```
@@ -64,14 +73,14 @@ request
   │    default → isolated Git worktree (when the repo has a commit)
   │    --no-worktree → current checkout (dirty repo blocked unless --allow-dirty)
   ├─ scan repository (gitignore-aware, secrets/binaries excluded)
-  ├─ build bounded context
+  ├─ build bounded context (content secret scan before delivery)
   ├─ generate deterministic plan
   ├─ validate plan (task count, required fields, risk labels)
   ├─ detect verification commands
   ├─ show approval summary ──► user approves or aborts
   └─ for each task:
        ├─ render prompt (task + context + previous failure)
-       ├─ execute via selected adapter
+       ├─ execute via selected adapter (streamed stdout/stderr)
        ├─ snapshot Git/state
        ├─ run verification commands (unless --no-verify)
        └─ on failure: retry up to 2 times with actual failure context
@@ -113,6 +122,74 @@ Each adapter declares an `AgentCapabilities` matrix (non-interactive, file
 editing, permission control, exit codes, usage reporting, and so on) that is
 surfaced by `meru doctor`.
 
+## Streaming execution
+
+`SubprocessRunner.run` uses `subprocess.Popen` with binary pipes, one reader
+thread per stream, and a thread-safe queue. The main thread drains the queue,
+enforces the timeout, and forwards optional redacted chunks to the UI. Output is
+accumulated up to `max_output_chars`; the pipes keep draining after the limit so
+a chatty agent cannot deadlock. On timeout, Meru kills the process (and its
+process group on POSIX), joins the readers, and returns a `CommandResult` with
+`timed_out=True`. The existing adapter interface and `CommandResult` fields are
+preserved.
+
+## CLI presentation
+
+`meru/ui/` provides a standard-library terminal identity:
+
+- ANSI colour only on a TTY, disabled by `NO_COLOR` or `TERM=dumb`.
+- Windows virtual-terminal mode enabled through `ctypes` when available.
+- ASCII fallback for non-UTF terminals, including a `UnicodeEncodeError` guard
+  that degrades box/block glyphs to ASCII instead of crashing.
+- A live 1-line status on stderr for interactive terminals, and readable
+  periodic lines for non-TTY output.
+- Sections: PREPARE, PLAN & APPROVAL, EXECUTE & VERIFY, SUMMARY.
+- Final summary: RESULT, DURATION, CHANGED FILES, VERIFICATION, REPORT, WORKTREE.
+
+The orchestrator emits `ProgressEvent` objects; the CLI consumes them without
+changing the orchestrator's programmatic `progress` callback.
+
+### Interactive launcher
+
+`meru` with no subcommand opens an interactive home screen only when both
+stdin and stdout are TTYs and `--json` is absent. Otherwise it prints `--help`
+and exits 0, so scripts and CI never block.
+
+`meru/ui/launcher.py` keeps dispatch pure (`parse_command`), so slash-command
+behaviour is unit-tested without a terminal:
+
+| Input | Action |
+|---|---|
+| `/agent <opencode\|copilot>` | switch adapter for the current session |
+| `/mode <plan\|build>` | choose what plain text runs |
+| `/doctor`, `/scan`, `/report` | reuse the existing subcommand handlers |
+| `/clear` | redraw the home screen |
+| `/help`, `/exit` (or `/quit`) | help / leave |
+| plain text | `meru plan` or `meru build` per active mode |
+
+`build` dispatch never sets `--yes`, so approval stays explicit.
+
+### Live status line
+
+`LiveStatus` renders `spinner <stage> · <activity> [MM:SS]` and rewrites it in
+place with `\r` plus a clear-to-end-of-line escape when colour/ANSI is usable.
+Without ANSI it pads over the previous line. `meru/ui/activity.py` turns agent
+chunks into a short summary: OpenCode JSON events (`text`, `tool_use`,
+`step_finish`, `error`) become `reading meru/cli.py` / `received N tokens`,
+while copilot and verification fall back to the last non-empty line. Activity
+is truncated to the terminal width; `--verbose` bypasses the live line and
+prints the raw redacted stream instead.
+
+`format_elapsed` (`1m 05s`) is still used by the final summary; `format_clock`
+(`[MM:SS]`) is separate so summary output and its tests are unchanged.
+
+## Rate limits
+
+`orchestration/rate_limit.py` recognizes common indicators (HTTP 429, "rate
+limit", quota exceeded, too many requests). A rate-limited attempt is classified
+as `rate_limited`, which is not in the retryable set, so Meru does not enter an
+automatic retry loop. The CLI prints a clear warning.
+
 ## Execution isolation
 
 - Default mode creates a temporary Git worktree from `HEAD` and runs there.
@@ -136,6 +213,7 @@ Failure classification (`retry_policy.py`):
 - `verification_failed`
 - `policy_violation`
 - `budget_exceeded`
+- `rate_limited` (never retried automatically)
 
 The retry budget is capped at two retries after the initial attempt, including
 when configured higher. The previous attempt's real verification output is fed

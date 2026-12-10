@@ -22,7 +22,16 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"), _REDACTED),
     (re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"), _REDACTED),
+    (re.compile(r"\bgh[ousr]_[A-Za-z0-9]{30,}\b"), _REDACTED),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), _REDACTED),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), _REDACTED),
+    (
+        re.compile(
+            r"(?i)\baws_?secret_?access_?key\b(\s*[:=]\s*[\"']?)([A-Za-z0-9/+=]{40})"
+        ),
+        r"\1\2" + _REDACTED,
+    ),
+    (re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b"), _REDACTED),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"), _REDACTED),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), _REDACTED),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{12,}"), "Bearer " + _REDACTED),

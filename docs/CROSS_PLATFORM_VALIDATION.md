@@ -13,7 +13,10 @@ looks portable.
 | `meru --help` | Validated locally + CI | Validated through CI |
 | `python -m meru --help` | Validated locally + CI | Validated through CI |
 | `meru doctor` | Validated locally + CI | Validated through CI |
-| Real provider E2E (`opencode`) | Validated locally | Not run in CI (manual alpha step) |
+| Streaming execution + CLI UX (unit tests) | Validated locally (2026-12-07) | Not re-run this session |
+| Content-based secret scan (unit tests) | Validated locally (2026-12-07) | Not re-run this session |
+| Interactive launcher + live 1-line (unit tests) | Validated locally (2026-12-10) | Not run |
+| Real provider E2E (`opencode`) | Validated locally (2026-12-03) | Not run in CI (manual alpha step) |
 | CI job defined | Yes | Yes |
 
 The macOS rows above are backed by a successful GitHub Actions run on
@@ -142,6 +145,135 @@ print("hello from Meru")
 The report was written to `<temp-repo>/.meru/last_report.md` and
 `<temp-repo>/.meru/last_report.json`.
 
+## Alpha stabilization re-validation (Windows, 2026-12-10)
+
+This section records the local verification of the interactive launcher and the
+live 1-line status. It is a **local Windows run only**; no CI run and no macOS
+run were performed for these changes.
+
+Environment: repository development `.venv` on Windows 10.0.26300,
+Python 3.11.15, pytest 9.1.1.
+
+Full suite:
+
+```text
+........................................................................ [ 76%]
+........................................................................ [ 95%]
+................                                                         [100%]
+============================== warnings summary ===============================
+.venv\Lib\site-packages\discord\player.py:30
+  ... DeprecationWarning: 'audioop' is deprecated and slated for removal in Python 3.13
+    import audioop
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+376 passed, 1 warning in 27.52s
+```
+
+Split: 257 application tests + 119 orchestrator tests. The single warning is the
+pre-existing `discord.py` `audioop` deprecation.
+
+Subcommand exit codes re-checked after the parser change (`required=False`):
+
+```text
+python -m meru --help          -> exit 0
+python -m meru                 -> exit 0 (non-TTY prints help, no loop)
+python -m meru doctor          -> exit 0
+python -m meru doctor --json   -> exit 0
+python -m meru scan --json     -> exit 0
+python -m meru plan "..." --json -> exit 0
+python -m meru report --json   -> exit 0
+```
+
+Launcher screen rendered from a UTF-8 stream (verbatim excerpt):
+
+```text
+██      ██  ██████████  ████████    ██      ██
+████  ████  ██          ██      ██  ██      ██
+██  ██  ██  ████████    ████████    ██      ██
+██      ██  ██          ██    ██    ██      ██
+██      ██  ██████████  ██      ██    ██████
+
+Meru 0.1.0 · local coding-agent orchestrator
+# repo    · alpha/friend-testing-2026-12-03
+# agent  ...
+
+┃ Mode    plan
+┃ Agent   opencode
+┃ Verify  auto-detect
+
+/agent /mode /doctor /scan /report /help /exit
+```
+
+New orchestrator test coverage:
+
+- Launcher: slash-command classification, agent/mode switching, unknown
+  command, EOF exit, non-TTY fallback to `--help`, ASCII banner, cp1252
+  degradation, and that `build` dispatch never auto-approves.
+- Live line: `format_clock` `[MM:SS]`, truncation width/ellipsis, in-place `\r`
+  redraw, no ANSI when colour is disabled or `NO_COLOR` is set, non-TTY dedupe,
+  and activity parsing for OpenCode JSON plus plain-text fallback.
+
+The interactive TTY loop itself is exercised through injected fake streams; a
+human-driven TTY session is still a manual step.
+
+### Previous stabilization pass (Windows, 2026-12-07)
+
+This section records the additional local verification performed after the
+streaming executor, CLI presentation, structured events, rate-limit handling, and
+content-based secret scanning were added. It is a **local Windows run only**; no
+new CI run and no macOS run were performed for these changes.
+
+Environment: repository development `.venv` on Windows 10.0.26300,
+Python 3.11.15, pytest 9.1.1.
+
+Full suite:
+
+```text
+........................................................................ [ 21%]
+........................................................................ [ 43%]
+........................................................................ [ 65%]
+........................................................................ [ 87%]
+...........................................                              [100%]
+============================== warnings summary ===============================
+.venv\Lib\site-packages\discord\player.py:30
+  ... DeprecationWarning: 'audioop' is deprecated and slated for removal in Python 3.13
+    import audioop
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+331 passed, 1 warning in 56.75s
+```
+
+Split: 257 application tests + 74 orchestrator tests (49 original + 25 new). The
+single warning is the pre-existing `discord.py` `audioop` deprecation.
+
+CLI entry points observed (both exit 0):
+
+```text
+.venv\Scripts\python.exe -m meru --help   -> exit 0
+.venv\Scripts\python.exe -m meru doctor   -> exit 0
+```
+
+`meru build "..." --dry-run` also produced a plan without writing source or
+executing an agent. The console-script form `meru ...` was not re-run in this
+session because the console script is installed by the editable install rather
+than by the development `.venv` state used here.
+
+New orchestrator test coverage added in this batch:
+
+- Streaming subprocess: concurrent stdout/stderr drain, timeout with partial
+  output, output cap, stdin delivery, cleanup, callback-exception isolation.
+- CLI rendering: non-TTY and `NO_COLOR` emit no ANSI, forced colour emits ANSI,
+  ASCII fallback, elapsed formatting, non-TTY live-status lines, verbose agent
+  output on stderr, summary labels for verified/unverified results.
+- Events and rate limits: stage/task events emitted, callback exceptions do not
+  break a run, HTTP 429/quota is classified `rate_limited` and not retried.
+- Secret scanning: high-confidence token families detected, ordinary code not
+  flagged, secret-bearing files excluded from context with path + category only,
+  report JSON structurally redacted.
+
+These results are unit/integration tests with fake agents. They do **not**
+constitute a new real-provider E2E run on either platform.
+
 ## macOS validation (executed through CI)
 
 macOS was not available locally; validation ran on GitHub Actions.
@@ -202,8 +334,10 @@ runs are a manual tester step.
 | Paths | `pathlib.Path`, `.resolve()`, explicit workspace containment |
 | Temp directories | `tempfile`, worktrees under the system temp directory |
 | Process termination | timeout + `kill`, new process group/session where supported |
+| Subprocess streaming | reader thread per pipe + queue; main thread enforces timeout |
 | Environment | filtered allow-list; secret-looking variables removed |
 | Encoding | explicit UTF-8 with replacement for captured output |
+| Terminal output | ANSI only on TTY, `NO_COLOR` respected, ASCII fallback, non-TTY line mode |
 | Git worktrees | platform-independent `git worktree` argument arrays |
 | Symlinks | not followed during scans/snapshots |
 
@@ -224,9 +358,12 @@ runs are a manual tester step.
 ## Remaining limitations
 
 - No macOS provider E2E yet (CI validates install/CLI/tests/doctor only).
+- The 2026-12-07 streaming/UI/secret-scan verification was Windows-local only; it
+  has not been executed on macOS.
 - No OS-level sandbox or network isolation.
 - No adapters for providers other than OpenCode and GitHub Copilot CLI.
 - Verification depends on the target repository having a runnable test command
   or an explicit `verification_commands` entry.
 - Worktrees are not merged or deleted automatically.
-- Secret redaction is best-effort and filename-based detection is not exhaustive.
+- Secret protection is best-effort: filename policy plus high-confidence content
+  regex. It is not a secret manager and does not guarantee detection.

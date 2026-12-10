@@ -2,18 +2,22 @@
 
 Every child process is launched with an argument array (``shell=False``), an
 explicit working directory, a timeout, captured output and a filtered
-environment.
+environment.  Output is consumed by reader threads so long-running agents
+stream progress without pipe deadlocks.
 """
 
 from __future__ import annotations
 
+import codecs
 import os
+import queue
 import re
+import signal
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from meru.core.models import CommandResult
 from meru.core.redaction import SecretRedactor
@@ -61,6 +65,9 @@ _ENV_KEEP = {
 # Explicitly allowed non-secret prefixes needed by agent runtimes.
 _ENV_KEEP_PREFIXES = ("OPENCODE_", "NODE_", "NPM_", "PYTHON", "VIRTUAL_ENV", "CONDA_")
 
+_READ_CHUNK = 4096
+_IO_JOIN_TIMEOUT = 5.0
+
 
 def safe_subprocess_env(
     overrides: Optional[dict[str, str]] = None,
@@ -100,8 +107,22 @@ def _display_command(argv: Iterable[str], redactor: SecretRedactor) -> str:
     return display
 
 
+def _terminate(process: subprocess.Popen[bytes]) -> None:
+    """Terminate a child and, on POSIX, its process group."""
+    if os.name != "nt":
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            return
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
 class SubprocessRunner:
-    """Run commands with timeouts, capture and cancellation support."""
+    """Run commands with timeouts, streaming capture and cancellation support."""
 
     def __init__(
         self,
@@ -125,6 +146,7 @@ class SubprocessRunner:
         env: Optional[dict[str, str]] = None,
         execution_id: Optional[str] = None,
         input_text: Optional[str] = None,
+        on_output: Optional[Callable[[str, str], None]] = None,
     ) -> CommandResult:
         if not isinstance(argv, list) or not argv or not all(
             isinstance(part, str) and part for part in argv
@@ -200,45 +222,134 @@ class SubprocessRunner:
             with self._lock:
                 self._processes[execution_id] = process
 
+        state_lock = threading.Lock()
+        buffers: dict[str, str] = {"stdout": "", "stderr": ""}
+        overflow: dict[str, bool] = {"stdout": False, "stderr": False}
+        truncated = False
+        events: "queue.Queue[tuple[str, Optional[str]]]" = queue.Queue()
+
+        def append(name: str, text: str) -> None:
+            nonlocal truncated
+            with state_lock:
+                remaining = self.max_output_chars - len(buffers[name])
+                if remaining <= 0:
+                    overflow[name] = True
+                    truncated = True
+                    return
+                buffers[name] += text[:remaining]
+                if len(text) > remaining:
+                    overflow[name] = True
+                    truncated = True
+
+        def read_stream(name: str, stream) -> None:
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            read = getattr(stream, "read1", None) or stream.read
+            try:
+                while True:
+                    raw = read(_READ_CHUNK)
+                    if not raw:
+                        break
+                    text = decoder.decode(raw)
+                    if text:
+                        append(name, text)
+                        events.put((name, text))
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    tail = decoder.decode(b"", final=True)
+                except Exception:  # pragma: no cover - defensive decoder path
+                    tail = ""
+                if tail:
+                    append(name, tail)
+                    events.put((name, tail))
+                events.put((name, None))
+
+        def write_stdin() -> None:
+            try:
+                assert process.stdin is not None
+                process.stdin.write(input_text.encode("utf-8"))  # type: ignore[union-attr]
+                process.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                try:
+                    process.stdin.close()  # type: ignore[union-attr]
+                except (AttributeError, OSError, ValueError):
+                    pass
+
+        threads: list[threading.Thread] = [
+            threading.Thread(target=read_stream, args=("stdout", process.stdout), daemon=True),
+            threading.Thread(target=read_stream, args=("stderr", process.stderr), daemon=True),
+        ]
+        if input_text is not None:
+            threads.append(threading.Thread(target=write_stdin, daemon=True))
+        for thread in threads:
+            thread.start()
+
         timed_out = False
         error = ""
+        active = 2
+        deadline = started + timeout
+
+        def deliver(name: str, text: str) -> None:
+            if on_output is None:
+                return
+            try:
+                on_output(name, self.redactor.redact(text))
+            except Exception:  # pragma: no cover - user callback must not kill the run
+                pass
+
+        while active > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                error = f"Process exceeded timeout of {timeout:g} seconds and was terminated"
+                _terminate(process)
+                break
+            try:
+                name, text = events.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                continue
+            if text is None:
+                active -= 1
+            else:
+                deliver(name, text)
+
+        if timed_out:
+            # Drain whatever the readers can still deliver after termination.
+            drain_deadline = time.monotonic() + _IO_JOIN_TIMEOUT
+            while active > 0 and time.monotonic() < drain_deadline:
+                try:
+                    name, text = events.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if text is None:
+                    active -= 1
+                else:
+                    deliver(name, text)
+
+        for thread in threads:
+            thread.join(timeout=_IO_JOIN_TIMEOUT)
         try:
-            stdout_raw, stderr_raw = process.communicate(
-                input=(input_text.encode("utf-8") if input_text is not None else None),
-                timeout=timeout,
-            )
+            process.wait(timeout=_IO_JOIN_TIMEOUT)
         except subprocess.TimeoutExpired:
-            timed_out = True
-            error = f"Process exceeded timeout of {timeout:g} seconds and was terminated"
+            _terminate(process)
             try:
-                process.kill()
-            except OSError:
-                pass
-            try:
-                stdout_raw, stderr_raw = process.communicate(timeout=10)
+                process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                stdout_raw, stderr_raw = b"", b""
-        except Exception as exc:  # pragma: no cover - defensive process crash path
-            error = f"Process communication failed: {exc}"
-            try:
-                process.kill()
-            except OSError:
                 pass
-            stdout_raw, stderr_raw = b"", b""
         finally:
             if execution_id:
                 with self._lock:
                     self._processes.pop(execution_id, None)
 
-        stdout = _decode(stdout_raw or b"")
-        stderr = _decode(stderr_raw or b"")
-        truncated = False
-        if len(stdout) > self.max_output_chars:
+        stdout = buffers["stdout"]
+        stderr = buffers["stderr"]
+        if overflow["stdout"]:
             stdout = stdout[: self.max_output_chars] + "\n... [stdout truncated by Meru]"
-            truncated = True
-        if len(stderr) > self.max_output_chars:
+        if overflow["stderr"]:
             stderr = stderr[: self.max_output_chars] + "\n... [stderr truncated by Meru]"
-            truncated = True
 
         return CommandResult(
             argv=argv,
@@ -258,8 +369,5 @@ class SubprocessRunner:
             process = self._processes.get(execution_id)
         if process is None:
             return False
-        try:
-            process.kill()
-            return True
-        except OSError:
-            return False
+        _terminate(process)
+        return True

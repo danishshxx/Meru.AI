@@ -97,6 +97,13 @@ install the Xcode Command Line Tools.
 Both `meru` and `python -m meru` must work after installation. They invoke the
 same CLI.
 
+The `meru` console script is created by `python -m pip install -e ".[dev]"`. If
+an already-activated terminal still reports `meru: command not found` (PowerShell
+`CommandNotFoundException`), the install did not run in that environment: run the
+install command above from the repository root, then open a new terminal. The
+`python -m meru` form works from the repository root even before the script is
+on `PATH`.
+
 ## Run the test suite
 
 ```bash
@@ -173,7 +180,7 @@ records the real exit code/output and does not claim success.
 
 | Symptom | Check |
 |---|---|
-| `meru: command not found` | Activate the virtual environment, or use `python -m meru` |
+| `meru: command not found` / `CommandNotFoundException` | The console script only exists after an editable install. Activate `.venv`, run `python -m pip install -e ".[dev]"` from the repository root, then reopen the terminal. `python -m meru ...` also works from the repository root without the script. |
 | `python` not found on macOS | Use `python3` / `python3.11`, or activate the venv first |
 | PowerShell activation blocked | Use the per-process execution policy command above |
 | `module not found` for `discord`/`dotenv` | Re-run `python -m pip install -e ".[dev]"` |

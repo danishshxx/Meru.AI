@@ -4,6 +4,10 @@
 .env.*
 !.env.example
 
+# ==================== AGENT ====================
+.commandcode
+
+
 # ==================== DATABASE ====================
 # File SQLite (WAL mode bikin ada 2 file tambahan)
 *.db
@@ -45,6 +49,11 @@ desktop.ini
 # ==================== LOGS ====================
 *.log
 logs/
+
+# ==================== TEST / TOOL CACHES ====================
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # ==================== MERU LOCAL ORCHESTRATOR ====================
 # Generated repo maps, plans, prompts and execution reports.

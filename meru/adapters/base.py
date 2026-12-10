@@ -7,7 +7,7 @@ import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from meru.core.models import AgentCapabilities, AgentExecutionResult, AgentInfo
 from meru.orchestration.executor import SubprocessRunner, safe_subprocess_env
@@ -19,6 +19,7 @@ class AgentOptions:
     allow_shell: bool = False
     run_id: str = ""
     extra: dict[str, str] = field(default_factory=dict)
+    on_output: Optional[Callable[[str, str], None]] = None
 
 
 class AgentAdapter(ABC):

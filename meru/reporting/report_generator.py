@@ -24,6 +24,17 @@ def _fence(text: str, *, limit: int = 4000, redactor: SecretRedactor) -> str:
     return "```text\n" + content + "\n```" if content else "_No output._"
 
 
+def _redact_value(value: Any, redactor: SecretRedactor) -> Any:
+    """Recursively redact strings while keeping the JSON structure valid."""
+    if isinstance(value, str):
+        return redact_text(value, redactor)
+    if isinstance(value, dict):
+        return {key: _redact_value(item, redactor) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item, redactor) for item in value]
+    return value
+
+
 class ReportGenerator:
     def __init__(self, state_dir: Path) -> None:
         self.state_dir = Path(state_dir)
@@ -52,7 +63,14 @@ class ReportGenerator:
         run_dir.mkdir(parents=True, exist_ok=True)
         markdown = self.render_markdown(report)
         (run_dir / "report.md").write_text(markdown, encoding="utf-8")
-        payload = json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n"
+        payload = (
+            json.dumps(
+                _redact_value(report.to_dict(), self.redactor),
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
         (run_dir / "report.json").write_text(payload, encoding="utf-8")
         (self.state_dir / "last_report.md").write_text(markdown, encoding="utf-8")
         (self.state_dir / "last_report.json").write_text(payload, encoding="utf-8")

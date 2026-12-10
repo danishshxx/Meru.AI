@@ -8,6 +8,7 @@ from pathlib import Path
 
 from meru.adapters.base import AgentAdapter, AgentOptions
 from meru.core.models import AgentCapabilities, AgentExecutionResult, AgentInfo
+from meru.orchestration.rate_limit import detect_rate_limit
 
 _SECRET_TOOL_DENIES = [
     *(f"read({pattern})" for pattern in (
@@ -126,9 +127,13 @@ class CopilotAdapter(AgentAdapter):
             timeout=options.timeout_seconds,
             execution_id=options.run_id or f"copilot-{int(started)}",
             input_text=prompt,
+            on_output=options.on_output,
         )
         stderr_lower = result.stderr.lower()
         policy_notes: list[str] = []
+        rate_limit = detect_rate_limit(result.stderr, result.stdout, result.error)
+        if rate_limit:
+            policy_notes.append(rate_limit)
         if "permission denied" in stderr_lower or "denied" in stderr_lower:
             policy_notes.append("Copilot reported a denied tool permission; see stderr.")
         ok = result.exit_code == 0 and not result.timed_out

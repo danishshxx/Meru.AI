@@ -16,6 +16,21 @@ from typing import Callable, Optional
 from meru.adapters.base import AgentAdapter, AgentOptions
 from meru.adapters.registry import AgentRegistry
 from meru.config import MeruConfig
+from meru.core.events import (
+    KIND_ATTEMPT,
+    KIND_DONE,
+    KIND_RETRY,
+    KIND_STAGE_START,
+    KIND_STATUS,
+    KIND_TASK_START,
+    KIND_VERIFICATION,
+    KIND_WARNING,
+    STAGE_EXECUTE,
+    STAGE_PLAN,
+    STAGE_PREPARE,
+    STAGE_SUMMARY,
+    ProgressEvent,
+)
 from meru.core.exceptions import AgentError, MeruError, WorkspaceError
 from meru.core.redaction import redact_text
 from meru.core.models import (
@@ -29,10 +44,12 @@ from meru.core.models import (
 )
 from meru.orchestration.executor import SubprocessRunner
 from meru.orchestration.planner import generate_plan, load_plan, validate_plan
+from meru.orchestration.rate_limit import detect_rate_limit
 from meru.orchestration.retry_policy import (
     AGENT_ERROR,
     BUDGET_EXCEEDED,
     POLICY_VIOLATION,
+    RATE_LIMITED,
     TIMEOUT,
     VERIFICATION_FAILED,
     RetryPolicy,
@@ -54,6 +71,8 @@ from meru.workspace.scanner import scan_repository
 
 ApprovalCallback = Callable[[ApprovalRequest], bool]
 ProgressCallback = Callable[[str], None]
+EventCallback = Callable[[ProgressEvent], None]
+AgentOutputCallback = Callable[[str, str], None]
 
 
 @dataclass
@@ -74,6 +93,8 @@ class Orchestrator:
         runner: SubprocessRunner | None = None,
         reporter: ReportGenerator | None = None,
         progress: ProgressCallback | None = None,
+        on_event: EventCallback | None = None,
+        agent_output: AgentOutputCallback | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).expanduser().resolve()
         if not self.repo_root.is_dir():
@@ -84,6 +105,34 @@ class Orchestrator:
         self.state_dir = self.config.state_path(self.repo_root)
         self.reporter = reporter or ReportGenerator(self.state_dir)
         self.progress = progress or (lambda message: None)
+        self.on_event = on_event
+        self.agent_output = agent_output
+
+    def _emit(
+        self,
+        stage: str,
+        kind: str,
+        message: str,
+        *,
+        current: int = 0,
+        total: int = 0,
+        detail: str = "",
+    ) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(
+                ProgressEvent(
+                    stage=stage,
+                    kind=kind,
+                    message=message,
+                    current=current,
+                    total=total,
+                    detail=detail,
+                )
+            )
+        except Exception:  # pragma: no cover - UI callbacks must not break a run
+            pass
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -110,6 +159,7 @@ class Orchestrator:
         retries_used = 0
         worktree_info: Optional[WorktreeInfo] = None
         original_git = git_snapshot(self.repo_root)
+        self._emit(STAGE_PREPARE, KIND_STAGE_START, "Preparing workspace")
 
         def finish(
             *,
@@ -239,10 +289,13 @@ class Orchestrator:
             return finish(status="blocked", execution_root=execution_root, git_before=original_git)
 
         self.progress(f"Scanning repository at {execution_root} ...")
+        self._emit(STAGE_PREPARE, KIND_STATUS, f"Scanning repository at {execution_root}")
         scan = scan_repository(execution_root, self.config)
+        self._emit(STAGE_PREPARE, KIND_STATUS, f"Preparing context from {len(scan.files)} mapped file(s)")
         context = build_context(workspace, scan, request, self.config)
 
         # ---- plan -----------------------------------------------------
+        self._emit(STAGE_PLAN, KIND_STAGE_START, "Building execution plan")
         try:
             if plan_path:
                 plan = load_plan(plan_path, max_tasks=self.config.max_tasks)
@@ -264,6 +317,12 @@ class Orchestrator:
             return finish(status="blocked", execution_root=execution_root, git_before=original_git)
 
         self.reporter.write_plan(plan, run_dir)
+        self._emit(
+            STAGE_PLAN,
+            KIND_STATUS,
+            f"Plan ready with {len(plan.tasks)} task(s)",
+            total=len(plan.tasks),
+        )
 
         # ---- agent selection -----------------------------------------
         try:
@@ -303,8 +362,10 @@ class Orchestrator:
                 else None
             ),
         )
+        self._emit(STAGE_PLAN, KIND_STATUS, "Waiting for approval")
         if not approve(approval):
             errors.append("Execution was not approved.")
+            self._emit(STAGE_PLAN, KIND_WARNING, "Execution was not approved")
             return finish(
                 status="aborted",
                 execution_root=execution_root,
@@ -312,15 +373,17 @@ class Orchestrator:
                 plan=plan,
                 git_before=original_git,
             )
+        self._emit(STAGE_PLAN, KIND_STATUS, "Plan approved; starting execution")
 
         # ---- execute tasks -------------------------------------------
+        self._emit(STAGE_EXECUTE, KIND_STAGE_START, "Executing and verifying tasks")
         git_before = git_snapshot(execution_root)
         before_meta = self._snapshot(execution_root)
         retry_policy = RetryPolicy(self.config.max_retries)
         final_verification = None
         overall_started = time.monotonic()
 
-        for task in plan.tasks:
+        for task_index, task in enumerate(plan.tasks, start=1):
             if time.monotonic() - overall_started > self.config.max_run_seconds:
                 errors.append(
                     f"Run budget of {self.config.max_run_seconds}s exceeded before task {task.task_id}."
@@ -332,9 +395,25 @@ class Orchestrator:
             attempt_number = 1
             previous_failure: Optional[str] = None
             self.progress(f"Executing {task.task_id}: {task.description}")
+            self._emit(
+                STAGE_EXECUTE,
+                KIND_TASK_START,
+                task.description,
+                current=task_index,
+                total=len(plan.tasks),
+                detail=task.task_id,
+            )
             while True:
                 attempt_started_at = datetime.now(timezone.utc).isoformat()
                 attempt_started = time.monotonic()
+                self._emit(
+                    STAGE_EXECUTE,
+                    KIND_ATTEMPT,
+                    f"{task.task_id} attempt {attempt_number}",
+                    current=task_index,
+                    total=len(plan.tasks),
+                    detail=task.task_id,
+                )
                 prompt = self._build_prompt(task, context, previous_failure, agent_info)
                 prompt_path = run_dir / "prompts" / f"{task.task_id}-attempt-{attempt_number}.md"
                 prompt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -347,6 +426,7 @@ class Orchestrator:
                         timeout_seconds=float(self.config.agent_timeout_seconds),
                         allow_shell=self.config.allow_agent_shell,
                         run_id=f"{run_id}-{task.task_id}-{attempt_number}",
+                        on_output=self.agent_output,
                     ),
                 )
                 git_after_attempt = self._clean_git_snapshot(git_snapshot(execution_root), execution_root)
@@ -355,15 +435,34 @@ class Orchestrator:
                 failure_summary = ""
 
                 if not agent_result.ok:
-                    failure_kind = TIMEOUT if agent_result.timed_out else AGENT_ERROR
-                    failure_summary = self._agent_failure_summary(agent_result)
+                    rate_limit = detect_rate_limit(
+                        agent_result.stderr,
+                        agent_result.error,
+                        agent_result.final_output,
+                    )
+                    if rate_limit:
+                        failure_kind = RATE_LIMITED
+                        failure_summary = rate_limit
+                        warnings.append(rate_limit)
+                        self._emit(STAGE_EXECUTE, KIND_WARNING, rate_limit)
+                    else:
+                        failure_kind = TIMEOUT if agent_result.timed_out else AGENT_ERROR
+                        failure_summary = self._agent_failure_summary(agent_result)
                 else:
                     if not no_verify:
+                        self._emit(
+                            STAGE_EXECUTE,
+                            KIND_VERIFICATION,
+                            "Running verification",
+                            current=task_index,
+                            total=len(plan.tasks),
+                        )
                         verification = run_verification(
                             verification_commands,
                             workspace,
                             self.runner,
                             timeout_seconds=float(self.config.verification_timeout_seconds),
+                            on_output=self.agent_output,
                         )
                         final_verification = verification
                         if not verification.ok:
@@ -405,10 +504,12 @@ class Orchestrator:
                 if retry_policy.should_retry(attempt_number, failure_kind):
                     retries_used += 1
                     previous_failure = failure_summary
-                    self.progress(
+                    message = (
                         f"{task.task_id} attempt {attempt_number} failed ({failure_kind}); "
-                        f"retrying ({retries_used}/{self.config.max_retries})..."
+                        f"retrying ({retries_used}/{self.config.max_retries})"
                     )
+                    self.progress(message + "...")
+                    self._emit(STAGE_EXECUTE, KIND_RETRY, message, current=task_index, total=len(plan.tasks))
                     attempt_number += 1
                     continue
 
@@ -452,6 +553,7 @@ class Orchestrator:
             status = "failed"
 
         self.progress(f"Run {run_id} finished with status: {status}")
+        self._emit(STAGE_SUMMARY, KIND_DONE, f"Run finished with status: {status}")
         return finish(
             status=status,
             execution_root=execution_root,

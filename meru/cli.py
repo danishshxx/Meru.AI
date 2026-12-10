@@ -12,6 +12,20 @@ from typing import Any, Optional
 from meru import __version__
 from meru.adapters.registry import AgentRegistry
 from meru.config import MeruConfig, save_default_config
+from meru.core.events import (
+    KIND_ATTEMPT,
+    KIND_DONE,
+    KIND_RETRY,
+    KIND_STAGE_START,
+    KIND_STATUS,
+    KIND_TASK_START,
+    KIND_VERIFICATION,
+    KIND_WARNING,
+    STAGE_EXECUTE,
+    STAGE_PLAN,
+    STAGE_PREPARE,
+    ProgressEvent,
+)
 from meru.core.exceptions import MeruError
 from meru.core.logger import configure_logging
 from meru.core.models import ApprovalRequest, Plan
@@ -20,14 +34,31 @@ from meru.orchestration.orchestrator import Orchestrator
 from meru.orchestration.planner import generate_plan, load_plan, render_plan_markdown, save_plan
 from meru.orchestration.verifier import detect_verification_commands
 from meru.reporting.report_generator import ReportGenerator
+from meru.ui import Console, LiveStatus, activity_from_output, summary_rows
 from meru.workspace.context_builder import build_context
 from meru.workspace.git_utils import git_snapshot
 from meru.workspace.protection import Workspace
 from meru.workspace.scanner import scan_repository, write_repo_map, write_scan_metadata
 
+_STAGE_TITLES = {
+    STAGE_PREPARE: "PREPARE",
+    STAGE_PLAN: "PLAN & APPROVAL",
+    STAGE_EXECUTE: "EXECUTE & VERIFY",
+}
+
+_STAGE_STATUS = {
+    STAGE_PREPARE: "Preparing workspace",
+    STAGE_PLAN: "Building execution plan",
+    STAGE_EXECUTE: "Executing tasks",
+}
+
 
 def _root(args: argparse.Namespace) -> Path:
     return Path(args.root).expanduser().resolve()
+
+
+def _console(args: argparse.Namespace) -> Console:
+    return Console(verbose=getattr(args, "verbose", False))
 
 
 def _print_json(payload: Any) -> None:
@@ -52,6 +83,7 @@ def _load_config(root: Path, args: argparse.Namespace) -> MeruConfig:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     root = _root(args)
+    console = _console(args)
     config = MeruConfig.load(root)
     registry = AgentRegistry(SubprocessRunner(max_output_chars=config.max_output_chars))
     agents = registry.detect_all()
@@ -108,49 +140,46 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         _print_json(payload)
         return 0
 
-    print("Meru.ai Local Orchestrator - Doctor")
-    print("=" * 44)
-    print(f"Meru version: {__version__}")
-    print(f"Python: {payload['python']['version']} ({payload['python']['executable']})")
-    print(f"OS: {payload['os']['platform']}")
-    print(f"Workspace: {root}")
-    print(f"State dir: {payload['state_dir']} (config {'found' if payload['config_exists'] else 'not found'})")
-    print(
-        f"Git: {'repo' if git.is_repo else 'not a repo'}"
-        + (f", branch={git.branch}, dirty={'yes' if git.dirty else 'no'}" if git.is_repo else "")
+    console.section("MERU DOCTOR")
+    console.kv("Meru version", __version__)
+    console.kv("Python", f"{payload['python']['version']} ({payload['python']['executable']})")
+    console.kv("OS", payload["os"]["platform"])
+    console.kv("Workspace", str(root))
+    console.kv("State dir", f"{payload['state_dir']} (config {'found' if payload['config_exists'] else 'not found'})")
+    console.kv(
+        "Git",
+        ("repo" if git.is_repo else "not a repo")
+        + (f", branch={git.branch}, dirty={'yes' if git.dirty else 'no'}" if git.is_repo else ""),
     )
-    print(
-        "Languages: "
-        + (", ".join(f"{k} ({v})" for k, v in languages.items()) or "not detected")
-    )
-    print("Manifests: " + (", ".join(manifests) or "none"))
-    print("Tests: " + (", ".join(tests[:8]) + (" ..." if len(tests) > 8 else "") or "none"))
-    print("")
-    print("Coding agents:")
+    console.kv("Languages", ", ".join(f"{k} ({v})" for k, v in languages.items()) or "not detected")
+    console.kv("Manifests", ", ".join(manifests) or "none")
+    console.kv("Tests", ", ".join(tests[:8]) + (" ..." if len(tests) > 8 else "") if tests else "none")
+
+    console.section("CODING AGENTS")
     for agent in agents:
         if not agent.installed:
             if agent.adapter_available:
-                print(f"  - {agent.name}: not installed")
+                console.step(f"{agent.name}: not installed")
             continue
         status = "usable" if agent.usable else "not usable"
         adapter = "verified adapter" if agent.adapter_available else "no verified adapter"
-        print(
-            f"  - {agent.name}: installed ({agent.version or 'version unknown'}), "
+        console.step(
+            f"{agent.name}: installed ({agent.version or 'version unknown'}), "
             f"auth={agent.auth_label()}, {adapter}, {status}"
         )
         if agent.notes:
-            print(f"      {agent.notes}")
+            console.status(f"    {agent.notes}")
     if not any(agent.installed for agent in agents):
-        print("  - No coding-agent CLI detected.")
-    print("")
+        console.step("No coding-agent CLI detected.")
+
+    console.section("VERIFICATION")
     if verification:
-        print("Detected verification:")
         for item in verification:
-            print(f"  - {item['description']}: {' '.join(item['command'])}")
+            console.step(f"{item['description']}: {' '.join(item['command'])}")
     else:
-        print("Detected verification: none (configure verification_commands in .meru/config.json)")
+        console.status("None detected (configure verification_commands in .meru/config.json)")
     if scan_error:
-        print(f"Scan warning: {scan_error}")
+        console.warning(f"Scan warning: {scan_error}")
     return 0
 
 
@@ -170,6 +199,7 @@ def _write_scan_artifacts(root: Path, config: MeruConfig):
 
 def cmd_init(args: argparse.Namespace) -> int:
     root = _root(args)
+    console = _console(args)
     config_path, created = save_default_config(root)
     config = MeruConfig.load(root)
     scan, map_path, meta_path = _write_scan_artifacts(root, config)
@@ -184,28 +214,41 @@ def cmd_init(args: argparse.Namespace) -> int:
             }
         )
         return 0
-    print(f"Config: {config_path} ({'created' if created else 'already exists, not overwritten'})")
-    print(f"Repository map: {map_path}")
-    print(f"Metadata: {meta_path}")
-    print(f"Files mapped: {len(scan.files)}")
-    print("Next: meru plan \"your task\" or meru build \"your task\"")
+    console.section("INITIALIZE")
+    console.kv("Config", f"{config_path} ({'created' if created else 'already exists, not overwritten'})")
+    console.kv("Repository map", str(map_path))
+    console.kv("Metadata", str(meta_path))
+    console.kv("Files mapped", str(len(scan.files)))
+    console.status('Next: meru plan "your task" or meru build "your task"')
     return 0
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
     root = _root(args)
+    console = _console(args)
     config = _load_config(root, args)
-    scan, map_path, meta_path = _write_scan_artifacts(root, config)
+    # A repository scan is in-process but can still take seconds on big trees;
+    # the live line keeps the terminal responsive and visibly alive.
+    live = LiveStatus(console, enabled=False if getattr(args, "json", False) else None)
+    live.start("Scanning repository")
+    try:
+        scan, map_path, meta_path = _write_scan_artifacts(root, config)
+    finally:
+        live.stop()
     if args.json:
         _print_json(scan.to_dict())
         return 0
-    print(f"Repository: {scan.root}")
-    print(f"Files mapped: {len(scan.files)} (excluded: {scan.excluded_count}, truncated: {scan.truncated})")
-    print("Languages: " + (", ".join(f"{k} ({v})" for k, v in scan.languages.items()) or "none"))
-    print(f"REPO_MAP.md: {map_path}")
-    print(f"Metadata: {meta_path}")
+    console.section("SCAN")
+    console.kv("Repository", str(scan.root))
+    console.kv(
+        "Files mapped",
+        f"{len(scan.files)} (excluded: {scan.excluded_count}, truncated: {'yes' if scan.truncated else 'no'})",
+    )
+    console.kv("Languages", ", ".join(f"{k} ({v})" for k, v in scan.languages.items()) or "none")
+    console.kv("REPO_MAP.md", str(map_path))
+    console.kv("Metadata", str(meta_path))
     for note in scan.notes:
-        print(f"Note: {note}")
+        console.status(f"Note: {note}")
     return 0
 
 
@@ -226,6 +269,7 @@ def _prepare_plan(root: Path, request: str, args: argparse.Namespace):
 
 def cmd_plan(args: argparse.Namespace) -> int:
     root = _root(args)
+    console = _console(args)
     config, plan = _prepare_plan(root, args.request, args)
     state = config.state_path(root)
     md_path, json_path = save_plan(plan, state)
@@ -239,10 +283,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
     if args.json:
         _print_json({"plan": plan.to_dict(), "markdown": str(md_path), "json": str(json_path)})
         return 0
-    print(render_plan_markdown(plan))
-    print(f"\nPlan written to: {md_path}")
-    print(f"Structured plan: {json_path}")
-    print("Review the plan before running: meru build \"...\" (or --plan-file)")
+    console.section("PLAN")
+    console.write(render_plan_markdown(plan))
+    console.kv("Plan written to", str(md_path))
+    console.kv("Structured plan", str(json_path))
+    console.status('Review the plan before running: meru build "..." (or --plan-file)')
     return 0
 
 
@@ -251,69 +296,144 @@ def cmd_plan(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _print_approval_request(approval: ApprovalRequest) -> None:
-    print("")
-    print("Planned execution")
-    print("=" * 44)
-    print(f"Agent: {approval.agent.name} ({approval.agent.executable or 'n/a'})")
-    print(f"Auth: {approval.agent.auth_label()}")
-    print(f"Workspace: {approval.workspace_root}")
+def _print_approval_request(approval: ApprovalRequest, console: Console) -> None:
+    # The PLAN & APPROVAL section header is already printed by the event
+    # renderer, so only the approval details are added here.
+    console.write()
+    console.write(console.paint("Approval required", "yellow"))
+    console.kv("Agent", f"{approval.agent.name} ({approval.agent.executable or 'n/a'})")
+    console.kv("Auth", approval.agent.auth_label())
+    console.kv("Workspace", approval.workspace_root)
     if approval.worktree:
-        print(f"Isolated worktree: {approval.worktree.get('path')}")
-        print(f"Worktree branch: {approval.worktree.get('branch')}")
-    print("Tasks:")
+        console.kv("Isolated worktree", str(approval.worktree.get("path")))
+        console.kv("Worktree branch", str(approval.worktree.get("branch")))
+    console.write("Tasks:")
     for task in approval.plan.tasks:
-        print(f"  - {task.task_id} [{task.risk_level}] {task.description}")
-    print("Verification:")
+        console.step(f"{task.task_id} [{task.risk_level}] {task.description}")
+    console.write("Verification:")
     if approval.verification_commands:
         for command in approval.verification_commands:
-            print(f"  - {command.description}: {' '.join(command.argv)}")
+            console.step(f"{command.description}: {' '.join(command.argv)}")
     else:
-        print("  - none detected (run will be unverified unless configured)")
+        console.warning("none detected (run will be unverified unless configured)")
     if approval.warnings:
-        print("Warnings:")
+        console.write("Warnings:")
         for warning in approval.warnings:
-            print(f"  - {warning}")
+            console.warning(f"  - {warning}")
 
 
-def _interactive_approval(approval: ApprovalRequest) -> bool:
-    _print_approval_request(approval)
+def _ask_approval(console: Console) -> bool:
     if not sys.stdin.isatty():
-        print(
-            "\nApproval is required but stdin is not interactive. "
-            "Re-run with --yes after reviewing the plan.",
-            file=sys.stderr,
+        console.error(
+            "Approval is required but stdin is not interactive. "
+            "Re-run with --yes after reviewing the plan."
         )
         return False
-    answer = input("\nType 'yes' to approve execution, anything else to abort: ").strip().lower()
+    try:
+        answer = input("\nType 'yes' to approve execution, anything else to abort: ").strip().lower()
+    except EOFError:
+        return False
     return answer == "yes"
+
+
+def _render_event(event: ProgressEvent, console: Console, live: LiveStatus) -> None:
+    if event.kind == KIND_STAGE_START:
+        live.stop()
+        live.set_activity("")
+        console.section(_STAGE_TITLES.get(event.stage, event.stage.upper()))
+        live.start(_STAGE_STATUS.get(event.stage, event.message))
+    elif event.kind == KIND_TASK_START:
+        live.update(f"Executing task {event.current}/{event.total}: {event.message}")
+    elif event.kind == KIND_ATTEMPT:
+        # A new attempt means the previous activity summary is stale.
+        live.set_activity("")
+        live.update(f"{event.message}...")
+    elif event.kind == KIND_VERIFICATION:
+        live.set_activity("")
+        live.update(f"Task {event.current}/{event.total}: running verification...")
+    elif event.kind == KIND_RETRY:
+        live.stop()
+        console.warning(event.message)
+        live.start(event.message)
+    elif event.kind == KIND_WARNING:
+        live.stop()
+        console.warning(event.message)
+        live.start("Continuing...")
+    elif event.kind == KIND_STATUS:
+        live.update(event.message)
+    elif event.kind == KIND_DONE:
+        live.stop()
+
+
+def _print_report_notes(report, console: Console) -> None:
+    if report.warnings:
+        console.section("WARNINGS")
+        for warning in report.warnings:
+            console.warning(f"- {warning}")
+    if report.errors:
+        console.section("ERRORS")
+        for error in report.errors:
+            console.error(f"- {error}")
+    if report.manual_work:
+        console.section("NEXT STEPS")
+        for item in report.manual_work:
+            console.step(item)
 
 
 def cmd_build(args: argparse.Namespace) -> int:
     root = _root(args)
+    console = _console(args)
     request = (args.request or "").strip()
     if not request and args.plan_file:
         plan = load_plan(args.plan_file)
         request = plan.request
     if not request:
-        print("Error: provide a task request or --plan-file.", file=sys.stderr)
+        console.error("Error: provide a task request or --plan-file.")
         return 2
 
     config = _load_config(root, args)
     if args.dry_run:
         _, plan = _prepare_plan(root, request, args)
-        print(render_plan_markdown(plan))
-        print("\nDry run only: no approval requested and no code was executed.")
+        console.section("PLAN")
+        console.write(render_plan_markdown(plan))
+        console.warning("Dry run only: no approval requested and no code was executed.")
         return 0
 
-    orchestrator = Orchestrator(root, config=config)
-    if args.yes:
-        def approve(_approval: ApprovalRequest) -> bool:
-            _print_approval_request(_approval)
-            print("\nApproval auto-granted by --yes.")
+    json_mode = bool(args.json)
+    live = LiveStatus(console, enabled=False if (json_mode or args.verbose) else None)
+
+    def on_event(event: ProgressEvent) -> None:
+        if json_mode:
+            return
+        _render_event(event, console, live)
+
+    def on_agent_output(stream_name: str, text: str) -> None:
+        if json_mode:
+            return
+        if args.verbose:
+            # Verbose keeps the raw stream (no in-place overwrite).
+            console.agent_output(stream_name, text)
+            return
+        activity = activity_from_output(stream_name, text)
+        if activity:
+            live.set_activity(activity)
+
+    orchestrator = Orchestrator(
+        root,
+        config=config,
+        on_event=on_event,
+        agent_output=on_agent_output,
+    )
+
+    def approve(approval: ApprovalRequest) -> bool:
+        live.stop()
+        if json_mode:
+            return True if args.yes else _ask_approval(console)
+        _print_approval_request(approval, console)
+        if args.yes:
+            console.status("Approval auto-granted by --yes.")
             return True
-    else:
-        approve = _interactive_approval
+        return _ask_approval(console)
 
     try:
         report = orchestrator.run(
@@ -327,23 +447,18 @@ def cmd_build(args: argparse.Namespace) -> int:
             manual_plan=args.manual_plan,
         )
     except MeruError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        console.error(f"Error: {exc}")
         return 1
+    finally:
+        live.stop()
 
-    if args.json:
+    if json_mode:
         _print_json(report.to_dict())
     else:
-        print("")
-        print(f"Run status: {report.status.upper()}")
-        print(f"Run ID: {report.run_id}")
-        print(f"Duration: {report.duration_seconds:.2f}s")
-        if report.worktree and report.worktree.get("created"):
-            print(f"Worktree: {report.worktree.get('path')} ({report.worktree.get('branch')})")
-        print(f"Report: {Path(report.state_dir) / 'last_report.md'}")
-        if report.errors:
-            print("Errors:")
-            for error in report.errors:
-                print(f"  - {error}")
+        console.section("SUMMARY")
+        for label, value, color in summary_rows(report):
+            console.kv(label, value, color=color)
+        _print_report_notes(report, console)
     return {
         "success": 0,
         "success_unverified": 0,
@@ -360,6 +475,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def cmd_report(args: argparse.Namespace) -> int:
     root = _root(args)
+    console = _console(args)
     config = MeruConfig.load(root)
     state = config.state_path(root)
     generator = ReportGenerator(state)
@@ -368,25 +484,25 @@ def cmd_report(args: argparse.Namespace) -> int:
         markdown_path = run_dir / "report.md"
         json_path = run_dir / "report.json"
         if not markdown_path.is_file() and not json_path.is_file():
-            print(f"Error: report '{args.run}' not found in {run_dir}", file=sys.stderr)
+            console.error(f"Error: report '{args.run}' not found in {run_dir}")
             return 1
         if args.json:
             print(json_path.read_text(encoding="utf-8") if json_path.is_file() else "{}")
         else:
-            print(markdown_path.read_text(encoding="utf-8"))
+            console.write(markdown_path.read_text(encoding="utf-8"))
         return 0
     if args.json:
         payload = generator.latest_json()
         if payload is None:
-            print("No report found. Run meru build first.", file=sys.stderr)
+            console.error("No report found. Run meru build first.")
             return 1
         _print_json(payload)
         return 0
     markdown = generator.latest_markdown()
     if markdown is None:
-        print("No report found. Run meru build first.", file=sys.stderr)
+        console.error("No report found. Run meru build first.")
         return 1
-    print(markdown)
+    console.write(markdown)
     return 0
 
 
@@ -402,8 +518,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"meru {__version__}")
     parser.add_argument("--root", default=".", help="Repository/workspace root (default: .)")
-    parser.add_argument("--verbose", action="store_true", help="Verbose logging")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--verbose", action="store_true", help="Verbose logging and agent output")
+    sub = parser.add_subparsers(dest="command", required=False)
 
     doctor = sub.add_parser("doctor", help="Inspect Python, OS, agents, auth and project status")
     doctor.add_argument("--json", action="store_true")
@@ -457,13 +573,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     configure_logging(getattr(args, "verbose", False))
+    console = _console(args)
+
+    # No subcommand: interactive home launcher on a TTY, otherwise plain help.
+    # Scripts, pipes, CI, and --json must never enter the interactive loop.
+    from meru.ui.launcher import run_launcher, should_launch
+
+    if getattr(args, "command", None) is None:
+        if not should_launch(args):
+            parser.print_help()
+            return 0
+        try:
+            return run_launcher(_root(args), console)
+        except KeyboardInterrupt:
+            console.error("\nInterrupted.")
+            return 130
+
     try:
         return int(args.func(args))
     except KeyboardInterrupt:
-        print("\nInterrupted.", file=sys.stderr)
+        console.error("\nInterrupted.")
         return 130
     except MeruError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        console.error(f"Error: {exc}")
         return 1
 
 

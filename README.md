@@ -42,8 +42,110 @@ This repository contains **two systems that coexist**:
   not sandbox the process. Read [`docs/SECURITY.md`](docs/SECURITY.md).
 
 New testers should start with
-[`docs/FRIEND_TEST_GUIDE.md`](docs/FRIEND_TEST_GUIDE.md). Installation details are
+[`docs/FRIEND_TESTING.md`](docs/FRIEND_TESTING.md). Installation details are
 in [`docs/SETUP.md`](docs/SETUP.md).
+
+---
+
+## ⚡ Quick Start (local orchestrator)
+
+This is the shortest path for a new developer. Meru does not bundle an AI model;
+it coordinates a coding-agent CLI that you install and authenticate yourself.
+
+### 1. Prerequisites
+
+- Python 3.10 or newer, and Git.
+- One supported coding-agent CLI on your `PATH`:
+  - [OpenCode](https://opencode.ai/docs/) (`opencode`), or
+  - GitHub Copilot CLI (`copilot`).
+- Authenticate that CLI using **its own official instructions** before running
+  `meru build`. Never send API keys or tokens to the project owner.
+
+### 2. Install
+
+Windows PowerShell:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+```
+
+macOS Terminal:
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+```
+
+The editable install creates the `meru` console script. If an already-open
+terminal still reports `meru: command not found`, open a new terminal or use
+`python -m meru`.
+
+### 3. Check your environment
+
+```bash
+meru doctor
+```
+
+This reports Python, OS, Git, detected languages, verification commands, and
+which coding agents are installed/usable. Fix any warning before continuing.
+
+### 4. Basic workflow
+
+```bash
+meru                                      # interactive home launcher (TTY only)
+meru init                                  # create .meru/config.json + repo map
+meru scan                                  # regenerate .meru/REPO_MAP.md
+meru plan "Add a small health-check command"   # review only, no code changes
+meru build "Add a small health-check command"  # plan -> approve -> execute -> verify
+meru report                                # show the latest run report
+```
+
+Running `meru` with no subcommand on an interactive terminal opens a home screen
+with the `MERU` banner, detected adapters (`READY`/`MISSING`), the active repo
+and branch, and a prompt. Type a task to run the active mode, or use slash
+commands: `/agent`, `/mode`, `/doctor`, `/scan`, `/report`, `/clear`, `/help`,
+`/exit`. When stdin/stdout is not a TTY (or `--json` is used), `meru` prints
+`--help` and exits 0 instead of starting a loop.
+
+`doctor`, `init`, `scan`, `plan`, and `report` work without a provider.
+`build` requires OpenCode or Copilot CLI, installed and authenticated.
+
+### 5. Approval and worktree safety
+
+- `build` displays the plan and waits for explicit approval. `--yes` exists for
+  automation, but review the plan first.
+- By default, execution happens in an isolated Git worktree/branch. Meru never
+  commits, merges, or deletes that worktree; review the changes and merge them
+  yourself.
+- `--no-worktree` runs in the current checkout. A dirty checkout is blocked
+  unless you pass `--allow-dirty`.
+- If verification was not performed, the result is reported as
+  `success_unverified`, never as verified success.
+
+### 6. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `meru: command not found` | Run `python -m pip install -e ".[dev]"`, then open a new terminal |
+| `No compatible coding agent` | Install/authenticate OpenCode or Copilot CLI and re-run `meru doctor` |
+| Agent auth `unknown` | Run a real `meru build`; Meru never inspects credential stores |
+| Build blocked by dirty repo | Commit/stash, use the default worktree, or pass `--allow-dirty` |
+| Verification unavailable | Add `verification_commands` to `.meru/config.json` |
+
+### 7. Known limitations
+
+- **No OS sandbox or network isolation.** The agent runs with your user
+  permissions.
+- Secret filename policy and content-based regex scanning are best-effort, not a
+  guarantee. Do not test on a repository full of real credentials.
+- Rate limits (HTTP 429/quota) are reported but not retried automatically.
+- Real provider E2E on macOS is still a manual alpha step; CI validates install,
+  CLI, diagnostics, and the test suite only.
 
 ---
 
@@ -396,24 +498,24 @@ Current local result (Windows, Python 3.11.15): see
 - [x] ServiceResult contract
 - [x] Test suite
 
-### 🔄 Sprint 2 — AI Layer + OpenRouter
+### ✅ Sprint 2 — AI Layer + OpenRouter
 
-- [ ] `AIClient` interface
-- [ ] OpenRouter adapter
-- [ ] AI router
-- [ ] Usage/token tracking
-- [ ] Coding prompt
-- [ ] Research prompt
-- [ ] Academic prompt
-- [ ] End-to-end AI billing flow
+- [x] `AIClient` interface
+- [x] OpenRouter adapter
+- [x] AI router
+- [x] Usage/token tracking
+- [x] Coding prompt
+- [x] Research prompt
+- [x] Academic prompt
+- [x] End-to-end AI billing flow
 
-### ⏳ Sprint 3 — Discord Bot
+### ✅ Sprint 3 — Discord Bot
 
-- [ ] Discord client
+- [x] Discord client
 - [ ] `/ask`
-- [ ] `/mode`
-- [ ] `/clear`
-- [ ] `/balance`
+- [x] `/mode`
+- [x] `/clear`
+- [x] `/balance`
 - [ ] `/history`
 - [ ] Admin `/addsaldo`
 
@@ -494,6 +596,10 @@ Fitur utama:
 - Eksekusi di Git worktree terisolasi secara default.
 - Approval eksplisit sebelum eksekusi.
 - Verifikasi dari exit code command nyata, dengan maksimal 2 retry.
+- Streaming output agent + live status line (tanpa terminal freeze).
+- CLI hierarchy: PREPARE / PLAN & APPROVAL / EXECUTE & VERIFY / SUMMARY.
+- Content-based secret scanning sebelum file masuk context agent.
+- Rate-limit detection (HTTP 429 / quota) tanpa retry loop otomatis.
 - Laporan Markdown/JSON di `.meru/`.
 - Batas workspace, exclusion secret, environment filtering, timeout, dan output limit.
 
@@ -582,6 +688,11 @@ never as a verified success.
 | Isolated Git worktree execution | Implemented, default |
 | Verification from real exit codes | Implemented |
 | Bounded retries (max 2) | Implemented |
+| Streaming subprocess output + live status | Implemented |
+| Interactive launcher with slash commands | Implemented (TTY only) |
+| Live 1-line spinner + `[MM:SS]` clock | Implemented |
+| Content-based secret exclusion before context | Implemented (best-effort regex) |
+| Rate-limit detection without auto-retry | Implemented |
 | Markdown/JSON reports in `.meru/` | Implemented |
 | Workspace/secret/environment controls | Implemented, adapter-level |
 | OS sandbox / network isolation | **Not implemented** |
@@ -611,7 +722,7 @@ cannot be selected.
 Read more:
 
 - [`docs/SETUP.md`](docs/SETUP.md) — Windows/macOS installation
-- [`docs/FRIEND_TEST_GUIDE.md`](docs/FRIEND_TEST_GUIDE.md) — shortest tester workflow
+- [`docs/FRIEND_TESTING.md`](docs/FRIEND_TESTING.md) — shortest tester workflow
 - [`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md) — what was actually validated
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - [`docs/SECURITY.md`](docs/SECURITY.md)

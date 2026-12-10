@@ -35,9 +35,17 @@ its own privileged helpers; full network isolation; multi-tenant isolation.
 ## Secret handling
 
 - Secret files are never included in the repository context sent to an agent.
-- Detection is conservative and filename-based: `.env*` (except examples),
-  keys, certificates, credential stores, SSH/GPG/AWS/Kube directories, and
-  common token files.
+- Filename-based detection is conservative: `.env*` (except examples), keys,
+  certificates, credential stores, SSH/GPG/AWS/Kube directories, and common
+  token files.
+- Before a file excerpt is added to agent context, Meru also scans eligible text
+  content with high-confidence regex patterns (OpenAI/Anthropic keys, GitHub
+  tokens, AWS access keys, Google/Slack/Stripe tokens, private-key headers, and
+  explicit credential assignments). A detected file is excluded and reported by
+  path plus category only; the matched value is never logged.
+- High-confidence content scanning reduces but does not eliminate leak risk.
+  Regex detection is best-effort and may miss unusual formats or secrets split
+  across files.
 - Secret files are included in metadata snapshots so Meru can detect an attempt
   to modify or delete them. Their contents are never opened by Meru.
 - If a protected secret file is modified or removed, the run is marked `failed`
@@ -45,7 +53,8 @@ its own privileged helpers; full network isolation; multi-tenant isolation.
 - Child processes receive a filtered environment. Variables matching token,
   password, secret, private-key, and common provider API-key patterns are
   removed, including overrides.
-- Reports and captured output pass through pattern-based redaction. Redaction is
+- Reports and captured output pass through pattern-based redaction. Report JSON
+  is redacted structurally; Markdown is redacted as a whole. Redaction is
   best-effort and cannot recognize every secret format.
 - Meru never reads `.env` files or credential stores for configuration.
 
@@ -54,11 +63,17 @@ its own privileged helpers; full network isolation; multi-tenant isolation.
 - Commands are passed as argument arrays with `shell=False`.
 - Every child has an explicit working directory, timeout, captured stdout and
   stderr, and a maximum output size.
+- Stdout and stderr are drained concurrently by reader threads and a thread-safe
+  queue, so chatty agents cannot deadlock on a full pipe. Streaming callbacks
+  receive redacted chunks for verbose mode.
 - Prompts are delivered over stdin, not embedded in argv, avoiding shell parsing,
   Windows `.cmd` multi-line truncation, and command-line length limits.
-- Processes are terminated on timeout, and Meru records the timeout as a failure.
+- Processes are terminated on timeout (including the process group on POSIX), and
+  Meru records the timeout as a failure.
 - Verification commands come from Meru configuration or detection; they are not
   derived from repository text.
+- Provider rate-limit indicators (HTTP 429, quota exceeded, too many requests)
+  are reported as warnings and are deliberately not retried automatically.
 
 ## Approval and Git safety
 
@@ -133,8 +148,10 @@ Verified behavior: normal file creation/editing allowed; shell denied; external
 4. **Copilot telemetry.** `--disable-client-telemetry` disables client-owned
    telemetry; server-side telemetry or OpenTelemetry configuration may still
    apply outside Meru's control.
-5. **Secret detection is name-based.** A secret in an unusually named file may
-   not be detected. Meru does not scan file contents for secret-looking text.
+5. **Content secret detection is best-effort.** Meru now scans eligible text
+   excerpts with high-confidence regex patterns, but an unusually formatted
+   secret, an unsupported provider format, or a secret in a binary file may still
+   be missed. This is not a secret manager and not a guarantee.
 6. **Prompt injection is mitigated, not eliminated.** Agents are told to treat
    repository content as untrusted data, and permissions restrict tools, but a
    model can still be influenced by hostile content.

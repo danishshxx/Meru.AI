@@ -13,6 +13,7 @@ from typing import Any
 from meru.adapters.base import AgentAdapter, AgentOptions
 from meru.core.models import AgentCapabilities, AgentExecutionResult, AgentInfo
 from meru.orchestration.executor import safe_subprocess_env
+from meru.orchestration.rate_limit import detect_rate_limit
 
 _SECRET_READ_GLOBS = [
     "*.env",
@@ -193,6 +194,7 @@ class OpencodeAdapter(AgentAdapter):
                 },
                 execution_id=options.run_id or f"opencode-{int(started)}",
                 input_text=prompt,
+                on_output=options.on_output,
             )
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -252,6 +254,9 @@ class OpencodeAdapter(AgentAdapter):
         if tool_counts:
             usage["tool_calls"] = tool_counts
         final_output = "\n".join(texts).strip() or "\n".join(plain).strip()
+        rate_limit = detect_rate_limit(result.stderr, result.stdout, result.error)
+        if rate_limit:
+            policy_notes.append(rate_limit)
         ok = result.exit_code == 0 and not result.timed_out and not errors
         error_text = result.error
         if errors:
