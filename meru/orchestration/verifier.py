@@ -6,10 +6,9 @@ not infer correctness from an agent's self-reported success.
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Optional
@@ -17,41 +16,23 @@ from typing import Callable, Optional
 from meru.config import MeruConfig
 from meru.core.models import ScanResult, VerificationCommand, VerificationResult
 from meru.core.redaction import SecretRedactor, redact_text
-from meru.orchestration.executor import SubprocessRunner, safe_subprocess_env
+from meru.orchestration.executor import SubprocessRunner
 from meru.workspace.protection import Workspace
 
 
 def _python_executable(root: Path) -> str:
-    candidates = [
-        root / ".venv" / "Scripts" / "python.exe",
-        root / ".venv" / "bin" / "python",
-        root / "venv" / "Scripts" / "python.exe",
-        root / "venv" / "bin" / "python",
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    # Fall back to the interpreter running Meru so verification works on both
-    # Windows and macOS even when the scanned project has no local virtualenv.
+    """Always use Meru's own interpreter, never a binary from the target repo."""
     return sys.executable
 
 
 def _module_available(python: str, module: str, cwd: Path) -> bool:
+    """Check module availability without spawning a repo-provided binary."""
     try:
-        result = subprocess.run(
-            [python, "-c", f"import {module}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            shell=False,
-            cwd=str(cwd),
-            env=safe_subprocess_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
+        if Path(python).resolve() != Path(sys.executable).resolve():
+            return False
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, AttributeError, OSError, ValueError):
         return False
-    return result.returncode == 0
 
 
 def _python_test_command(root: Path, scan: ScanResult) -> VerificationCommand | None:
@@ -69,8 +50,13 @@ def _python_test_command(root: Path, scan: ScanResult) -> VerificationCommand | 
     )
 
 
-def _node_test_command(root: Path, scan: ScanResult) -> VerificationCommand | None:
-    if "package.json" not in scan.manifests:
+def _node_test_command(
+    root: Path,
+    scan: ScanResult,
+    *,
+    allow: bool = False,
+) -> VerificationCommand | None:
+    if not allow or "package.json" not in scan.manifests:
         return None
     package_file = root / "package.json"
     try:
@@ -111,9 +97,13 @@ def detect_verification_commands(
     python_command = _python_test_command(workspace.root, scan)
     if python_command:
         commands.append(python_command)
-    node_command = _node_test_command(workspace.root, scan)
-    if node_command:
-        commands.append(node_command)
+    # package.json scripts.test is repository-controlled input. Never auto-run
+    # it before approval; require explicit configuration opt-in instead.
+    allow_node = getattr(config, "allow_package_json_test_script", False)
+    if allow_node:
+        node_command = _node_test_command(workspace.root, scan, allow=allow_node)
+        if node_command:
+            commands.append(node_command)
     return commands
 
 

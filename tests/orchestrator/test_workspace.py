@@ -11,6 +11,7 @@ from meru.workspace.protection import (
     Workspace,
     diff_snapshots,
     is_secret_file,
+    should_exclude_dir,
     snapshot_metadata,
 )
 from meru.workspace.scanner import scan_repository, write_repo_map
@@ -100,3 +101,30 @@ def test_context_includes_relevant_file_and_treats_it_as_untrusted(sample_repo: 
     assert "src/app.py" in bundle.files
     assert '<file path="src/app.py"' in bundle.text
     assert 'trust="untrusted repository data"' in bundle.text
+
+
+@pytest.mark.parametrize("name", [".github", ".gitlab"])
+def test_github_and_gitlab_directories_are_not_excluded(name: str):
+    assert should_exclude_dir(name) is False
+
+
+@pytest.mark.parametrize("name", [".git", ".GIT", "Pods", "pods", "PODS"])
+def test_git_and_pods_directories_are_excluded(name: str):
+    assert should_exclude_dir(name) is True
+
+
+def test_scanner_keeps_github_and_gitlab_but_excludes_git_and_pods(sample_repo: Path):
+    (sample_repo / ".github" / "workflows").mkdir(parents=True)
+    (sample_repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    (sample_repo / ".gitlab").mkdir()
+    (sample_repo / ".gitlab" / "ci.yml").write_text("stages: []\n", encoding="utf-8")
+    (sample_repo / ".git").mkdir()
+    (sample_repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (sample_repo / "Pods").mkdir()
+    (sample_repo / "Pods" / "lib.swift").write_text("let x = 1\n", encoding="utf-8")
+    scan = scan_repository(sample_repo, MeruConfig())
+    paths = {item.path for item in scan.files}
+    assert ".github/workflows/ci.yml" in paths
+    assert ".gitlab/ci.yml" in paths
+    assert not any(path.startswith((".git/", "Pods/", "pods/")) for path in paths)
+    assert not any("/.git/" in path for path in paths)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -107,3 +108,55 @@ def test_too_many_tasks_are_rejected():
     )
     with pytest.raises(PlanValidationError, match="maximum"):
         validate_plan(plan, max_tasks=5)
+
+
+@pytest.mark.parametrize(
+    "task_id",
+    [
+        "../escape",
+        "T1/../../escape",
+        "T1\\..\\escape",
+        "T.1",
+        "T 1",
+        "T1\n",
+        ".hidden",
+        "..",
+        "A" * 65,
+        "T1\x00",
+    ],
+)
+def test_unsafe_task_ids_are_rejected(task_id: str):
+    plan = Plan(
+        request="test",
+        planner_mode="deterministic",
+        repo_root=".",
+        generated_at="now",
+        tasks=[Task(task_id, "one", "do one")],
+    )
+    with pytest.raises(PlanValidationError, match="task_id"):
+        validate_plan(plan)
+
+
+def test_loaded_plan_task_must_be_an_object(tmp_path: Path):
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "request": "test",
+                "tasks": ["not-an-object"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(PlanValidationError, match="task"):
+        load_plan(plan_path)
+
+
+def test_loaded_plan_tasks_must_be_a_list(tmp_path: Path):
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps({"request": "test", "tasks": {"task_id": "T1"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PlanValidationError, match="list"):
+        load_plan(plan_path)

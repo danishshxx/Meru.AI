@@ -1,10 +1,22 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 
-from meru.cli import build_parser
+import pytest
+
+from meru.cli import build_parser, main
+from meru.core.models import (
+    AgentExecutionResult,
+    AttemptRecord,
+    CommandResult,
+    RunReport,
+    Task,
+    TaskRun,
+    VerificationResult,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -60,3 +72,107 @@ def test_console_script_exists_after_install():
     )
     assert result.returncode == 0, result.stderr
     assert "doctor" in result.stdout
+
+
+def test_build_json_redacts_secrets_and_keeps_json_keys(tmp_path: Path, monkeypatch, capsys):
+    secret = "sk-" + "a1B2" * 10
+    report = RunReport(
+        run_id="20260101-000000-abcdef",
+        request="demo",
+        status="failed",
+        started_at="now",
+        finished_at="now",
+        duration_seconds=0.1,
+        repo_root=str(tmp_path),
+        workspace_root=str(tmp_path),
+        state_dir=str(tmp_path / ".meru"),
+        errors=[f"leaked {secret}"],
+        warnings=[f"warned {secret}"],
+        task_runs=[
+            TaskRun(
+                task=Task("T1", "desc", "obj"),
+                status="failed",
+                attempts=[
+                    AttemptRecord(
+                        number=1,
+                        started_at="now",
+                        duration_seconds=0.1,
+                        agent_result=AgentExecutionResult(
+                            agent="fake",
+                            ok=True,
+                            exit_code=0,
+                            stdout=secret,
+                            stderr=f"stderr {secret}",
+                            final_output=secret,
+                        ),
+                        verification=VerificationResult(
+                            ok=False,
+                            available=True,
+                            commands=[
+                                CommandResult(
+                                    argv=["pytest"],
+                                    cwd=str(tmp_path),
+                                    exit_code=1,
+                                    stdout=f"out {secret}",
+                                    stderr=f"err {secret}",
+                                )
+                            ],
+                        ),
+                    )
+                ],
+            )
+        ],
+    )
+
+    class FakeOrchestrator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, *args, **kwargs):
+            return report
+
+    monkeypatch.setattr("meru.cli.Orchestrator", FakeOrchestrator)
+    code = main(["--root", str(tmp_path), "build", "demo task", "--yes", "--json"])
+    assert code == 1
+    out = capsys.readouterr().out
+    assert secret not in out
+    payload = json.loads(out)
+    assert payload["status"] == "failed"
+    assert payload["errors"][0] == "leaked [REDACTED]"
+    attempt = payload["task_runs"][0]["attempts"][0]
+    assert attempt["agent_result"]["stdout"] == "[REDACTED]"
+    assert attempt["verification"]["commands"][0]["stdout"] == "out [REDACTED]"
+
+
+def test_report_run_rejects_invalid_format(tmp_path: Path, capsys):
+    code = main(["--root", str(tmp_path), "report", "--run", "../outside"])
+    assert code != 0
+    captured = capsys.readouterr()
+    assert "invalid run ID" in captured.err
+
+
+def test_report_run_accepts_valid_generated_format(tmp_path: Path, capsys):
+    run_id = "20260101-120000-abcdef"
+    run_dir = tmp_path / ".meru" / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "report.json").write_text('{"run_id": "ok"}\n', encoding="utf-8")
+    code = main(["--root", str(tmp_path), "report", "--run", run_id, "--json"])
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == "ok"
+
+
+def test_report_run_rejects_symlink_escape(tmp_path: Path, capsys):
+    run_id = "20260101-120000-abcdef"
+    runs_root = tmp_path / ".meru" / "runs"
+    runs_root.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "report.json").write_text('{"escape": true}\n', encoding="utf-8")
+    try:
+        (runs_root / run_id).symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available on this platform")
+    code = main(["--root", str(tmp_path), "report", "--run", run_id, "--json"])
+    assert code != 0
+    captured = capsys.readouterr()
+    assert "escapes" in captured.err

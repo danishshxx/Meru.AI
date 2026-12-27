@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -29,16 +30,19 @@ from meru.core.events import (
 from meru.core.exceptions import MeruError
 from meru.core.logger import configure_logging
 from meru.core.models import ApprovalRequest, Plan
+from meru.core.redaction import SecretRedactor
 from meru.orchestration.executor import SubprocessRunner
 from meru.orchestration.orchestrator import Orchestrator
 from meru.orchestration.planner import generate_plan, load_plan, render_plan_markdown, save_plan
 from meru.orchestration.verifier import detect_verification_commands
-from meru.reporting.report_generator import ReportGenerator
+from meru.reporting.report_generator import ReportGenerator, _redact_value
 from meru.ui import Console, LiveStatus, activity_from_output, summary_rows
 from meru.workspace.context_builder import build_context
 from meru.workspace.git_utils import git_snapshot
 from meru.workspace.protection import Workspace
 from meru.workspace.scanner import scan_repository, write_repo_map, write_scan_metadata
+
+_RUN_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 
 _STAGE_TITLES = {
     STAGE_PREPARE: "PREPARE",
@@ -453,7 +457,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         live.stop()
 
     if json_mode:
-        _print_json(report.to_dict())
+        _print_json(_redact_value(report.to_dict(), SecretRedactor()))
     else:
         console.section("SUMMARY")
         for label, value, color in summary_rows(report):
@@ -480,7 +484,18 @@ def cmd_report(args: argparse.Namespace) -> int:
     state = config.state_path(root)
     generator = ReportGenerator(state)
     if args.run:
-        run_dir = state / "runs" / args.run
+        if not isinstance(args.run, str) or not _RUN_ID_RE.fullmatch(args.run):
+            console.error(
+                "Error: invalid run ID format (expected YYYYMMDD-HHMMSS-xxxxxx)."
+            )
+            return 1
+        runs_root = (state / "runs").resolve()
+        try:
+            run_dir = (runs_root / args.run).resolve()
+            run_dir.relative_to(runs_root)
+        except (OSError, ValueError):
+            console.error("Error: run path escapes the state runs directory.")
+            return 1
         markdown_path = run_dir / "report.md"
         json_path = run_dir / "report.json"
         if not markdown_path.is_file() and not json_path.is_file():

@@ -14,7 +14,6 @@ from meru.config import MeruConfig
 from meru.core.models import RepoFile, ScanResult
 from meru.workspace.git_utils import git_snapshot, is_git_repo, list_git_files
 from meru.workspace.protection import (
-    excluded_dir_names,
     is_secret_file,
     looks_binary,
     should_exclude_dir,

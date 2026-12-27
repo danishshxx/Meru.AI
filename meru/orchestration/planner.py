@@ -7,6 +7,7 @@ labelled as deterministic so Meru never pretends that an AI generated a plan.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -36,6 +37,7 @@ _RISK_WORDS_HIGH = {
 }
 _RISK_WORDS_LOW = {"docs", "documentation", "readme", "comment", "typo", "format", "lint"}
 _TEST_WORDS = {"test", "tests", "pytest", "testing", "coverage", "spec"}
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 def _risk(request: str) -> str:
@@ -147,33 +149,55 @@ def validate_plan(plan: Plan, *, max_tasks: int = 5) -> None:
     errors: list[str] = []
     if not isinstance(plan, Plan):
         raise PlanValidationError("Plan must be a Plan object.")
-    if not plan.request.strip():
+    if not isinstance(plan.request, str) or not plan.request.strip():
         errors.append("request must not be empty")
+    if not isinstance(plan.tasks, list):
+        raise PlanValidationError("Invalid plan: tasks must be a list.")
     if not plan.tasks:
         errors.append("plan must contain at least one task")
     if len(plan.tasks) > max_tasks:
         errors.append(f"plan contains {len(plan.tasks)} tasks; maximum is {max_tasks}")
     ids: set[str] = set()
     for index, task in enumerate(plan.tasks, start=1):
-        label = task.task_id or f"#{index}"
-        if not task.task_id.strip():
+        if not isinstance(task, Task):
+            errors.append(f"task #{index}: must be a Task object")
+            continue
+        task_id = task.task_id if isinstance(task.task_id, str) else ""
+        label = task_id or f"#{index}"
+        if not task_id.strip():
             errors.append(f"task {label}: task_id is empty")
-        if task.task_id in ids:
-            errors.append(f"task {label}: duplicate task_id")
-        ids.add(task.task_id)
-        if not task.description.strip():
+        elif not _TASK_ID_RE.fullmatch(task_id):
+            errors.append(
+                f"task {task_id!r}: invalid task_id "
+                "(expected [A-Za-z0-9][A-Za-z0-9_-]{0,63})"
+            )
+        if isinstance(task.task_id, str):
+            if task.task_id in ids:
+                errors.append(f"task {label}: duplicate task_id")
+            ids.add(task.task_id)
+        if not isinstance(task.description, str) or not task.description.strip():
             errors.append(f"task {label}: description is empty")
-        if not task.objective.strip():
+        if not isinstance(task.objective, str) or not task.objective.strip():
             errors.append(f"task {label}: objective is empty")
         if task.risk_level not in {"low", "medium", "high"}:
             errors.append(f"task {label}: invalid risk_level {task.risk_level!r}")
-        for path in task.relevant_files:
-            pure = PurePosixPath(path)
-            if pure.is_absolute() or ".." in pure.parts:
-                errors.append(f"task {label}: unsafe relevant file path {path!r}")
-            if is_secret_file(path):
-                errors.append(f"task {label}: secret relevant file {path!r}")
+        if not isinstance(task.relevant_files, list):
+            errors.append(f"task {label}: relevant_files must be a list")
+        else:
+            for path in task.relevant_files:
+                if not isinstance(path, str):
+                    errors.append(f"task {label}: invalid relevant file path {path!r}")
+                    continue
+                pure = PurePosixPath(path)
+                if pure.is_absolute() or ".." in pure.parts:
+                    errors.append(f"task {label}: unsafe relevant file path {path!r}")
+                if is_secret_file(path):
+                    errors.append(f"task {label}: secret relevant file {path!r}")
+        if not isinstance(task.dependencies, list):
+            errors.append(f"task {label}: dependencies must be a list")
     for task in plan.tasks:
+        if not isinstance(task, Task) or not isinstance(task.dependencies, list):
+            continue
         for dependency in task.dependencies:
             if dependency == task.task_id:
                 errors.append(f"task {task.task_id}: depends on itself")
@@ -242,10 +266,15 @@ def save_plan(plan: Plan, state_dir: Path) -> tuple[Path, Path]:
     return md_path, json_path
 
 
-def _task_from_dict(data: dict[str, Any]) -> Task:
+def _task_from_dict(data: Any) -> Task:
+    if not isinstance(data, dict):
+        raise PlanValidationError("Each plan task must be a JSON object.")
     allowed = {field.name for field in fields(Task)}
     filtered = {key: value for key, value in data.items() if key in allowed}
-    return Task(**filtered)
+    try:
+        return Task(**filtered)
+    except (TypeError, ValueError) as exc:
+        raise PlanValidationError(f"Invalid task structure: {exc}") from exc
 
 
 def load_plan(path: str | Path, *, max_tasks: int = 5) -> Plan:
@@ -256,15 +285,23 @@ def load_plan(path: str | Path, *, max_tasks: int = 5) -> Plan:
         raise PlanValidationError(f"Cannot load plan {plan_path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise PlanValidationError("Plan JSON must be an object.")
+    raw_tasks = raw.get("tasks", [])
+    if not isinstance(raw_tasks, list):
+        raise PlanValidationError("Plan tasks must be a list of objects.")
+    raw_notes = raw.get("notes", [])
+    if not isinstance(raw_notes, list):
+        raise PlanValidationError("Plan notes must be a list.")
     try:
         plan = Plan(
             request=str(raw["request"]),
             planner_mode=str(raw.get("planner_mode", "manual")),
             repo_root=str(raw.get("repo_root", "")),
             generated_at=str(raw.get("generated_at", "")),
-            tasks=[_task_from_dict(item) for item in raw.get("tasks", [])],
-            notes=[str(note) for note in raw.get("notes", [])],
+            tasks=[_task_from_dict(item) for item in raw_tasks],
+            notes=[str(note) for note in raw_notes],
         )
+    except PlanValidationError:
+        raise
     except (KeyError, TypeError, ValueError) as exc:
         raise PlanValidationError(f"Invalid plan structure: {exc}") from exc
     validate_plan(plan, max_tasks=max_tasks)

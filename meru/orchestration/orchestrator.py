@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import platform
+import re
 import secrets
 import sys
 import tempfile
@@ -31,7 +32,12 @@ from meru.core.events import (
     STAGE_SUMMARY,
     ProgressEvent,
 )
-from meru.core.exceptions import AgentError, MeruError, WorkspaceError
+from meru.core.exceptions import (
+    AgentError,
+    MeruError,
+    PlanValidationError,
+    WorkspaceError,
+)
 from meru.core.redaction import redact_text
 from meru.core.models import (
     ApprovalRequest,
@@ -73,6 +79,8 @@ ApprovalCallback = Callable[[ApprovalRequest], bool]
 ProgressCallback = Callable[[str], None]
 EventCallback = Callable[[ProgressEvent], None]
 AgentOutputCallback = Callable[[str, str], None]
+
+_SAFE_TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 @dataclass
@@ -247,22 +255,27 @@ class Orchestrator:
                         else "Execution is isolated in a Git worktree."
                     )
                 else:
-                    warnings.append(
-                        f"Could not create a Git worktree ({worktree_info.error}); "
-                        + ("running in place because the repository is clean." if not original_git.dirty else "")
+                    detail = worktree_info.error or "unknown Git error"
+                    errors.append(
+                        f"Could not create isolated Git worktree: {detail}. "
+                        "Refusing to fall back to in-place execution; fix the Git state or "
+                        "explicitly re-run with --no-worktree."
                     )
-                    if original_git.dirty:
-                        errors.append(
-                            "Worktree creation failed and the repository has uncommitted changes."
-                        )
-                        return finish(
-                            status="blocked",
-                            execution_root=self.repo_root,
-                            git_before=original_git,
-                        )
+                    return finish(
+                        status="blocked",
+                        execution_root=self.repo_root,
+                        git_before=original_git,
+                    )
             else:
-                warnings.append(
-                    "Git repository with a commit was not available; running in place with reduced isolation."
+                errors.append(
+                    "Isolated Git worktree execution requires a Git repository with at least "
+                    "one commit; refusing to fall back to in-place execution. Explicitly pass "
+                    "--no-worktree to run in the current directory."
+                )
+                return finish(
+                    status="blocked",
+                    execution_root=self.repo_root,
+                    git_before=original_git,
                 )
         if execution_root == self.repo_root:
             if original_git.dirty and not allow_dirty:
@@ -414,8 +427,18 @@ class Orchestrator:
                     total=len(plan.tasks),
                     detail=task.task_id,
                 )
+                try:
+                    prompt_path = self._prompt_path(run_dir, task.task_id, attempt_number)
+                except MeruError as exc:
+                    errors.append(str(exc))
+                    return finish(
+                        status="blocked",
+                        execution_root=execution_root,
+                        agent=agent_info,
+                        plan=plan,
+                        git_before=original_git,
+                    )
                 prompt = self._build_prompt(task, context, previous_failure, agent_info)
-                prompt_path = run_dir / "prompts" / f"{task.task_id}-attempt-{attempt_number}.md"
                 prompt_path.parent.mkdir(parents=True, exist_ok=True)
                 prompt_path.write_text(prompt, encoding="utf-8")
 
@@ -568,6 +591,28 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _prompt_path(run_dir: Path, task_id: str, attempt_number: int) -> Path:
+        """Resolve a prompt path and refuse any escape outside prompts/."""
+        if not isinstance(task_id, str) or not _SAFE_TASK_ID_RE.fullmatch(task_id):
+            raise PlanValidationError(f"Unsafe task_id for prompt path: {task_id!r}")
+        run_root = run_dir.resolve()
+        prompts_dir = (run_root / "prompts").resolve()
+        try:
+            prompts_dir.relative_to(run_root)
+        except ValueError as exc:
+            raise PlanValidationError("Prompt directory escapes the run directory.") from exc
+        prompts_dir.mkdir(parents=True, exist_ok=True)
+        candidate = prompts_dir / f"{task_id}-attempt-{attempt_number}.md"
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(prompts_dir)
+        except ValueError as exc:
+            raise PlanValidationError(
+                f"Prompt path escapes the prompts directory for task_id {task_id!r}."
+            ) from exc
+        return resolved
+
     @staticmethod
     def _new_run_id() -> str:
         return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)

@@ -6,12 +6,12 @@ used, so repository paths cannot be interpreted as shell syntax.
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 from meru.core.models import GitSnapshot
+from meru.orchestration.executor import safe_subprocess_env
 
 
 def _run_git(
@@ -20,8 +20,7 @@ def _run_git(
     *,
     timeout: int = 20,
 ) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env = safe_subprocess_env({"GIT_TERMINAL_PROMPT": "0"})
     return subprocess.run(
         ["git", "-C", str(root), *args],
         capture_output=True,

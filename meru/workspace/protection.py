@@ -71,7 +71,7 @@ _EXCLUDED_DIR_NAMES = {
     ".vscode",
     ".vs",
     "vendor",
-    "Pods",
+    "pods",
     ".gradle",
 }
 
@@ -153,7 +153,7 @@ def looks_binary(path: Path | str) -> bool:
 
 
 def should_exclude_dir(name: str) -> bool:
-    return name.lower() in _EXCLUDED_DIR_NAMES or name.startswith(".git")
+    return name.lower() in _EXCLUDED_DIR_NAMES
 
 
 def excluded_dir_names() -> set[str]:
