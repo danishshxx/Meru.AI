@@ -534,18 +534,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"meru {__version__}")
     parser.add_argument("--root", default=".", help="Repository/workspace root (default: .)")
     parser.add_argument("--verbose", action="store_true", help="Verbose logging and agent output")
+    parser.add_argument(
+        "--no-tui",
+        action="store_true",
+        help="Force the built-in (stdlib) interactive launcher instead of the Textual TUI",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Machine-readable output where supported (disables the interactive UI)",
+    )
     sub = parser.add_subparsers(dest="command", required=False)
 
     doctor = sub.add_parser("doctor", help="Inspect Python, OS, agents, auth and project status")
-    doctor.add_argument("--json", action="store_true")
+    doctor.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     doctor.set_defaults(func=cmd_doctor)
 
     init = sub.add_parser("init", help="Create .meru/config.json and repository metadata")
-    init.add_argument("--json", action="store_true")
+    init.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     init.set_defaults(func=cmd_init)
 
     scan = sub.add_parser("scan", help="Generate .meru/REPO_MAP.md")
-    scan.add_argument("--json", action="store_true")
+    scan.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     scan.add_argument("--context-chars", type=int, default=None)
     scan.set_defaults(func=cmd_scan)
 
@@ -554,7 +564,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--manual", action="store_true", help="Mark the plan as a manual template")
     plan.add_argument("--output", help="Additional path for the rendered PLAN.md")
     plan.add_argument("--context-chars", type=int, default=None)
-    plan.add_argument("--json", action="store_true")
+    plan.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     plan.set_defaults(func=cmd_plan)
 
     build = sub.add_parser("build", help="Plan, approve, execute and verify a task")
@@ -574,14 +584,46 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--max-retries", type=int, default=None, help="0-2 retries after first attempt")
     build.add_argument("--context-chars", type=int, default=None)
     build.add_argument("--dry-run", action="store_true", help="Generate and show the plan only")
-    build.add_argument("--json", action="store_true")
+    build.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     build.set_defaults(func=cmd_build)
 
     report = sub.add_parser("report", help="Show the latest execution report")
     report.add_argument("--run", help="Show a specific run ID")
-    report.add_argument("--json", action="store_true")
+    report.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     report.set_defaults(func=cmd_report)
     return parser
+
+
+def _import_tui():
+    """Lazily import the optional Textual UI.
+
+    Keeping this inside a function guarantees that none of the core
+    subcommands (doctor, init, scan, plan, build, report) ever import
+    ``textual``.  Raises ``ImportError`` when the optional extra is absent.
+    """
+    import importlib
+
+    return importlib.import_module("meru.ui.tui")
+
+
+def _launch_interactive(root: Path, console: Console, args: argparse.Namespace) -> int:
+    """Run the Textual TUI when available; otherwise use the stdlib launcher."""
+    from meru.ui.launcher import run_launcher
+
+    if not getattr(args, "no_tui", False):
+        try:
+            tui = _import_tui()
+        except ImportError:
+            tui = None
+        if tui is not None:
+            try:
+                result = tui.run_tui(
+                    root, console, verbose=bool(getattr(args, "verbose", False))
+                )
+                return int(result or 0)
+            except ImportError:
+                pass
+    return run_launcher(root, console)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -590,16 +632,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     configure_logging(getattr(args, "verbose", False))
     console = _console(args)
 
-    # No subcommand: interactive home launcher on a TTY, otherwise plain help.
+    # No subcommand: interactive TUI/launcher on a TTY, otherwise plain help.
     # Scripts, pipes, CI, and --json must never enter the interactive loop.
-    from meru.ui.launcher import run_launcher, should_launch
+    from meru.ui.launcher import should_launch
 
     if getattr(args, "command", None) is None:
         if not should_launch(args):
             parser.print_help()
             return 0
         try:
-            return run_launcher(_root(args), console)
+            return _launch_interactive(_root(args), console, args)
         except KeyboardInterrupt:
             console.error("\nInterrupted.")
             return 130

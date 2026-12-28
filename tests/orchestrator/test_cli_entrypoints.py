@@ -176,3 +176,82 @@ def test_report_run_rejects_symlink_escape(tmp_path: Path, capsys):
     assert code != 0
     captured = capsys.readouterr()
     assert "escapes" in captured.err
+
+
+def test_json_flag_parses_before_and_after_every_subcommand():
+    parser = build_parser()
+    pairs = [
+        (["--json", "doctor"], ["doctor", "--json"]),
+        (["--json", "init"], ["init", "--json"]),
+        (["--json", "scan"], ["scan", "--json"]),
+        (["--json", "plan", "add tests"], ["plan", "add tests", "--json"]),
+        (["--json", "build", "task"], ["build", "task", "--json"]),
+        (["--json", "report"], ["report", "--json"]),
+    ]
+    for before, after in pairs:
+        assert parser.parse_args(before).json is True
+        assert parser.parse_args(after).json is True
+    assert parser.parse_args(["doctor"]).json is False
+
+
+def test_json_flag_works_before_and_after_subcommand(tmp_path: Path, monkeypatch, capsys):
+    report = RunReport(
+        run_id="20260101-000000-abcdef",
+        request="demo task",
+        status="success",
+        started_at="now",
+        finished_at="now",
+        duration_seconds=0.1,
+        repo_root=str(tmp_path),
+        workspace_root=str(tmp_path),
+        state_dir=str(tmp_path / ".meru"),
+    )
+
+    class FakeOrchestrator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, *args, **kwargs):
+            return report
+
+    monkeypatch.setattr("meru.cli.Orchestrator", FakeOrchestrator)
+
+    run_id = "20260101-120000-abcdef"
+    run_dir = tmp_path / ".meru" / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "report.json").write_text('{"run_id": "ok"}\n', encoding="utf-8")
+
+    root = str(tmp_path)
+    invocations = {
+        "doctor": (
+            ["--root", root, "--json", "doctor"],
+            ["--root", root, "doctor", "--json"],
+        ),
+        "plan": (
+            ["--root", root, "--json", "plan", "add tests"],
+            ["--root", root, "plan", "add tests", "--json"],
+        ),
+        "build": (
+            ["--root", root, "--json", "build", "demo task", "--yes"],
+            ["--root", root, "build", "demo task", "--yes", "--json"],
+        ),
+        "report": (
+            ["--root", root, "--json", "report", "--run", run_id],
+            ["--root", root, "report", "--run", run_id, "--json"],
+        ),
+    }
+    for name, variants in invocations.items():
+        for argv in variants:
+            code = main(argv)
+            assert code == 0, f"{name} failed for {argv}"
+            payload = json.loads(capsys.readouterr().out)
+            assert isinstance(payload, dict)
+            if name == "doctor":
+                assert payload["meru_version"]
+                assert Path(payload["root"]) == tmp_path.resolve()
+            elif name == "plan":
+                assert "plan" in payload and "markdown" in payload
+            elif name == "build":
+                assert payload["status"] == "success"
+            elif name == "report":
+                assert payload == {"run_id": "ok"}

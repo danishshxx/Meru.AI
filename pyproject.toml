@@ -23,6 +23,11 @@ dependencies = [
 dev = [
     "pytest>=7.4",
 ]
+# Optional interactive Textual TUI. Core CLI subcommands and `meru/` stay
+# stdlib-only; `meru` falls back to the stdlib launcher when this is absent.
+tui = [
+    "textual>=1.0.0",
+]
 
 [project.scripts]
 meru = "meru.cli:main"
