@@ -6,6 +6,7 @@ import shutil
 from typing import Optional
 
 from meru.adapters.base import AgentAdapter
+from meru.adapters.cmdc import CmdcAdapter
 from meru.adapters.copilot import CopilotAdapter
 from meru.adapters.opencode import OpencodeAdapter
 from meru.core.exceptions import AgentNotFoundError, UnsupportedAgentError
@@ -34,6 +35,7 @@ class AgentRegistry:
         self._adapters: dict[str, AgentAdapter] = {
             "opencode": OpencodeAdapter(self.runner),
             "copilot": CopilotAdapter(self.runner),
+            "cmdc": CmdcAdapter(self.runner),
         }
 
     def adapter_names(self) -> list[str]:
@@ -97,7 +99,7 @@ class AgentRegistry:
                 )
             raise AgentNotFoundError(
                 "No compatible coding agent CLI was found on PATH. Meru supports "
-                "verified opencode and GitHub Copilot CLI adapters."
+                "verified opencode, GitHub Copilot CLI and Command Code (cmdc) adapters."
             )
 
         # Prefer a known-authenticated agent, then unknown authentication.

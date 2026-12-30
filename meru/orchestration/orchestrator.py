@@ -210,10 +210,10 @@ class Orchestrator:
             manual_work: list[str] = []
             if worktree_info and worktree_info.created:
                 manual_work.append(
-                    f"Review the uncommitted changes in the isolated worktree at "
+                    f"Review the changes in the isolated worktree at "
                     f"{worktree_info.path} (branch {worktree_info.branch!r}). "
-                    f"Commit the intended files in the worktree before merging, or copy "
-                    f"them into the original checkout. Meru does not merge or delete worktrees."
+                    f"Run `meru apply` to merge the worktree into the current branch, "
+                    f"or `meru clean` to remove an abandoned worktree."
                 )
             if verification is None or not getattr(verification, "available", False):
                 manual_work.append(
@@ -408,6 +408,17 @@ class Orchestrator:
                     pair for pair in ready if pair[0].name == chosen_name
                 )
             else:
+                if self._all_registered_agents_disabled():
+                    errors.append(
+                        "All registered agents are disabled in .meru/config.json. "
+                        "Enable one with /agent on <name>."
+                    )
+                    return finish(
+                        status="blocked",
+                        execution_root=execution_root,
+                        plan=plan,
+                        git_before=original_git,
+                    )
                 try:
                     agent_info, adapter = self.registry.select("auto")
                 except AgentError as exc:
@@ -419,6 +430,14 @@ class Orchestrator:
                         git_before=original_git,
                     )
         else:
+            if requested_agent in self._disabled_agents():
+                errors.append(self._disabled_agent_message(requested_agent))
+                return finish(
+                    status="blocked",
+                    execution_root=execution_root,
+                    plan=plan,
+                    git_before=original_git,
+                )
             try:
                 agent_info, adapter = self.registry.select(requested_agent)
             except AgentError as exc:
@@ -429,6 +448,15 @@ class Orchestrator:
                     plan=plan,
                     git_before=original_git,
                 )
+        selected_name = str(getattr(agent_info, "name", "") or "").strip().lower()
+        if selected_name in self._disabled_agents():
+            errors.append(self._disabled_agent_message(selected_name))
+            return finish(
+                status="blocked",
+                execution_root=execution_root,
+                plan=plan,
+                git_before=original_git,
+            )
         if not agent_info.usable:
             errors.append(
                 f"Selected agent {agent_info.name} is installed but authentication is {agent_info.auth_label()}."
@@ -884,6 +912,13 @@ class Orchestrator:
                         continue
                     if getattr(info, "usable", False) and adapter is not None:
                         ready.append((info, adapter))
+        disabled = self._disabled_agents()
+        if disabled:
+            ready = [
+                pair
+                for pair in ready
+                if str(getattr(pair[0], "name", "")).strip().lower() not in disabled
+            ]
         ready.sort(
             key=lambda pair: (
                 0 if getattr(pair[0], "auth_status", "") == "configured" else 1,
@@ -891,6 +926,56 @@ class Orchestrator:
             )
         )
         return ready
+
+    def _disabled_agents(self) -> set[str]:
+        raw = getattr(self.config, "disabled_agents", None)
+        if not raw:
+            return set()
+        result: set[str] = set()
+        for item in raw:
+            name = str(item or "").strip().lower()
+            if name:
+                result.add(name)
+        return result
+
+    @staticmethod
+    def _disabled_agent_message(name: str) -> str:
+        return (
+            f"Agent '{name}' is disabled in .meru/config.json. "
+            f"Enable with /agent on {name}."
+        )
+
+    def _registered_agent_names(self) -> set[str]:
+        names: set[str] = set()
+        detect_all = getattr(self.registry, "detect_all", None)
+        if callable(detect_all):
+            try:
+                for info in detect_all():
+                    if not getattr(info, "adapter_available", False):
+                        continue
+                    name = str(getattr(info, "name", "") or "").strip().lower()
+                    if name:
+                        names.add(name)
+            except Exception:
+                pass
+        if not names:
+            adapter_names = getattr(self.registry, "adapter_names", None)
+            if callable(adapter_names):
+                try:
+                    for item in adapter_names():
+                        name = str(item or "").strip().lower()
+                        if name:
+                            names.add(name)
+                except Exception:
+                    pass
+        return names
+
+    def _all_registered_agents_disabled(self) -> bool:
+        disabled = self._disabled_agents()
+        if not disabled:
+            return False
+        names = self._registered_agent_names()
+        return bool(names) and names.issubset(disabled)
 
     def _select_backup_agent(self, current_name: str, provider_state: ProviderState):
         ready = self._ready_agents()

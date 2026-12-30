@@ -151,6 +151,19 @@ def test_report_run_rejects_invalid_format(tmp_path: Path, capsys):
     assert "invalid run ID" in captured.err
 
 
+def test_report_run_rejects_traversal_and_invalid_generated_ids(tmp_path: Path, capsys):
+    for bad_run_id in (
+        "../outside",
+        "20260101-120000-abcdef/../../escape",
+        "20260101-120000-ABCDEF",
+        "not-a-run",
+    ):
+        code = main(["--root", str(tmp_path), "report", "--run", bad_run_id])
+        assert code != 0, bad_run_id
+        captured = capsys.readouterr()
+        assert "invalid run ID" in (captured.err + captured.out)
+
+
 def test_report_run_accepts_valid_generated_format(tmp_path: Path, capsys):
     run_id = "20260101-120000-abcdef"
     run_dir = tmp_path / ".meru" / "runs" / run_id

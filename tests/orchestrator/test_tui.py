@@ -75,6 +75,10 @@ class StubActions:
         self.scan_output = "SCAN COMPLETE\nfake scan output"
         self.report_output = "REPORT\nfake latest report"
         self.diff_output = "DIFF\nfake latest diff"
+        self.status_output = "MERU STATUS\nfake status output"
+        self.apply_output = "APPLY\nfake apply output"
+        self.clean_output = "CLEAN\nfake clean output"
+        self.disabled: set[str] = set()
 
     def detect_agents(self) -> list[AgentInfo]:
         self.calls.append("detect_agents")
@@ -86,9 +90,22 @@ class StubActions:
     def default_verify_command(self) -> str:
         return self.verify
 
+    def agent_statuses(self, agents: list[AgentInfo]) -> dict[str, str]:
+        from meru.adapters.pool import fallback_statuses
+
+        statuses = fallback_statuses(agents)
+        for name in list(statuses):
+            if name.lower() in self.disabled:
+                statuses[name] = "DISABLED"
+        return statuses
+
     def doctor_text(self) -> str:
         self.calls.append("doctor")
         return self.doctor_output
+
+    def status_text(self) -> str:
+        self.calls.append("status")
+        return self.status_output
 
     def scan_text(self) -> str:
         self.calls.append("scan")
@@ -105,6 +122,29 @@ class StubActions:
     def diff_text(self) -> str:
         self.calls.append("diff")
         return self.diff_output
+
+    def apply_text(self, *, run_id: Any = None, keep_worktree: bool = False) -> str:
+        self.calls.append(("apply", run_id, keep_worktree))
+        return self.apply_output
+
+    def clean_text(
+        self,
+        *,
+        run_id: Any = None,
+        all_worktrees: bool = False,
+        dry_run: bool = False,
+    ) -> str:
+        self.calls.append(("clean", run_id, all_worktrees, dry_run))
+        return self.clean_output
+
+    def set_agent_enabled(self, agent_name: str, enabled: bool) -> list[str]:
+        name = agent_name.strip().lower()
+        self.calls.append(("agent_toggle", name, enabled))
+        if enabled:
+            self.disabled.discard(name)
+        else:
+            self.disabled.add(name)
+        return sorted(self.disabled)
 
     def run_build(self, request: str, **kwargs: Any) -> RunReport:  # pragma: no cover
         raise AssertionError("build must never be executed by the plain stub")
@@ -154,10 +194,13 @@ def test_filter_slash_commands_matches_prefixes_only():
     assert names == [
         "agent",
         "mode",
+        "status",
         "doctor",
         "scan",
         "report",
         "diff",
+        "apply",
+        "clean",
         "clear",
         "help",
         "exit",
@@ -232,24 +275,28 @@ def test_slash_popup_opens_and_filters_in_real_time(tmp_path: Path):
             options = app.query_one("#slash-options", OptionList)
             assert popup.display is True
             assert app._slash_visible is True
-            assert options.option_count == 9
+            assert options.option_count == 12
             assert [name for name, _ in app._slash_matches] == [
                 "agent",
                 "mode",
+                "status",
                 "doctor",
                 "scan",
                 "report",
                 "diff",
+                "apply",
+                "clean",
                 "clear",
                 "help",
                 "exit",
             ]
             labels = [
-                str(options.get_option_at_index(index).prompt) for index in range(9)
+                str(options.get_option_at_index(index).prompt) for index in range(12)
             ]
             assert "/agent" in labels[0] and "Switch active coding agent" in labels[0]
-            assert "/diff" in labels[5] and "redacted diff" in labels[5]
-            assert "/exit" in labels[8] and "Exit Meru" in labels[8]
+            assert "/diff" in labels[6] and "redacted diff" in labels[6]
+            assert "/apply" in labels[7] and "/clean" in labels[8]
+            assert "/exit" in labels[11] and "Exit Meru" in labels[11]
 
             await pilot.press("down")
             await pilot.pause()
@@ -658,7 +705,7 @@ def test_hero_sidebar_footer_and_command_palette(tmp_path: Path):
             await _wait_until(pilot, lambda: isinstance(app.screen, ModalScreen))
             assert type(app.screen).__name__ == "CommandPaletteScreen"
             palette = app.screen.query_one("#palette-options", OptionList)
-            assert palette.option_count == 9
+            assert palette.option_count == 12
             await pilot.press("escape")
             await _wait_until(pilot, lambda: not isinstance(app.screen, ModalScreen))
 
@@ -1089,5 +1136,238 @@ def test_build_worker_callbacks_ignored_when_stale_or_cancelled(
             )
             actions.captured["on_output"]("stderr", "cancelled output")
             assert len(app.log_entries) == before
+
+    asyncio.run(scenario())
+
+# ---------------------------------------------------------------------------
+# 10. One-shot v0.2: /status, confirmed /apply + /clean, /agent on|off
+# ---------------------------------------------------------------------------
+
+
+def test_status_slash_runs_in_background_and_redacts(tmp_path: Path):
+    tui = _tui()
+    _modal, _Vertical, _Button, Input, _OptionList = _textual_widgets()
+
+    async def scenario() -> None:
+        actions = StubActions()
+        actions.status_output = f"MERU STATUS\nleaked {SECRET}\ncmdc DISABLED"
+        app = tui.MeruTui(tmp_path, actions=actions)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_until(pilot, lambda: app.detected_ready)
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            await _type_text(pilot, "/status")
+            await pilot.press("enter")
+            await _wait_until(
+                pilot,
+                lambda: actions.calls.count("status") == 1
+                and not app.worker_active
+                and "Status complete." in "\n".join(app.log_entries),
+            )
+            joined = "\n".join(app.log_entries)
+            assert app.view == "session"
+            assert "MERU STATUS" in joined
+            assert "cmdc DISABLED" in joined
+            assert SECRET not in joined
+            assert "[REDACTED]" in joined
+
+    asyncio.run(scenario())
+
+
+def test_apply_confirm_modal_cancel_is_default_and_confirm_runs(tmp_path: Path):
+    tui = _tui()
+    ModalScreen, _Vertical, Button, Input, _OptionList = _textual_widgets()
+
+    async def scenario() -> None:
+        actions = StubActions()
+        app = tui.MeruTui(tmp_path, actions=actions)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_until(pilot, lambda: app.detected_ready)
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            await _type_text(pilot, "/apply")
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: isinstance(app.screen, ModalScreen))
+            screen = app.screen
+            assert type(screen).__name__ == "ConfirmScreen"
+            cancel = screen.query_one("#cancel", Button)
+            await _wait_until(pilot, lambda: app.focused is cancel)
+            assert cancel.has_focus is True
+            assert "Confirm Apply" in str(screen.query_one("#confirm-title").render())
+            assert (
+                screen.query_one("#confirm-title", tui.Static)._render_markup is False
+            )
+            assert (
+                screen.query_one("#confirm-body", tui.Static)._render_markup is False
+            )
+            assert not any(
+                isinstance(call, tuple) and call[0] == "apply"
+                for call in actions.calls
+            )
+
+            # Default Enter activates Cancel and never starts a worker job.
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: not isinstance(app.screen, ModalScreen))
+            await pilot.pause()
+            assert app.view == "hero"
+            assert app.worker_active is False
+            assert not any(
+                isinstance(call, tuple) and call[0] == "apply"
+                for call in actions.calls
+            )
+
+            prompt.focus()
+            await _type_text(
+                pilot, "/apply --keep-worktree --run 20260101-120000-abcdef"
+            )
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: isinstance(app.screen, ModalScreen))
+            await pilot.click("#confirm")
+            await _wait_until(
+                pilot,
+                lambda: ("apply", "20260101-120000-abcdef", True) in actions.calls
+                and not app.worker_active
+                and "Apply complete." in "\n".join(app.log_entries),
+            )
+            assert not isinstance(app.screen, ModalScreen)
+            assert app.view == "session"
+            assert "APPLY" in "\n".join(app.log_entries)
+
+    asyncio.run(scenario())
+
+
+def test_clean_confirm_modal_cancel_then_confirm_passes_options(tmp_path: Path):
+    tui = _tui()
+    ModalScreen, _Vertical, _Button, Input, _OptionList = _textual_widgets()
+
+    async def scenario() -> None:
+        actions = StubActions()
+        app = tui.MeruTui(tmp_path, actions=actions)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_until(pilot, lambda: app.detected_ready)
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            await _type_text(pilot, "/clean --all --dry-run")
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: isinstance(app.screen, ModalScreen))
+            screen = app.screen
+            assert type(screen).__name__ == "ConfirmScreen"
+            await pilot.click("#cancel")
+            await _wait_until(pilot, lambda: not isinstance(app.screen, ModalScreen))
+            await pilot.pause()
+            assert app.worker_active is False
+            assert not any(
+                isinstance(call, tuple) and call[0] == "clean"
+                for call in actions.calls
+            )
+
+            prompt.focus()
+            await _type_text(pilot, "/clean --all --dry-run")
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: isinstance(app.screen, ModalScreen))
+            await pilot.click("#confirm")
+            await _wait_until(
+                pilot,
+                lambda: ("clean", None, True, True) in actions.calls
+                and not app.worker_active
+                and "Clean complete." in "\n".join(app.log_entries),
+            )
+            assert app.view == "session"
+            assert "CLEAN" in "\n".join(app.log_entries)
+
+    asyncio.run(scenario())
+
+
+def test_agent_off_on_toggles_pool_and_fails_closed_when_disabled(tmp_path: Path):
+    tui = _tui()
+    _modal, _Vertical, _Button, Input, _OptionList = _textual_widgets()
+
+    async def scenario() -> None:
+        actions = StubActions()
+        app = tui.MeruTui(tmp_path, actions=actions)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_until(pilot, lambda: app.detected_ready)
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            await _type_text(pilot, "/agent off copilot")
+            await pilot.press("enter")
+            await _wait_until(
+                pilot, lambda: app.agent_statuses.get("copilot") == "DISABLED"
+            )
+            assert ("agent_toggle", "copilot", False) in actions.calls
+            hero = str(app.query_one("#hero-status").render())
+            assert "copilot DISABLED" in hero
+
+            prompt.focus()
+            await _type_text(pilot, "/agent copilot")
+            await pilot.press("enter")
+            await _wait_until(
+                pilot,
+                lambda: "Agent 'copilot' is disabled in .meru/config.json. "
+                "Enable with /agent on copilot." in "\n".join(app.log_entries),
+            )
+            assert app.agent == "auto"
+            joined = "\n".join(app.log_entries)
+            assert "Agent 'copilot' is disabled" in joined
+
+            prompt.focus()
+            await _type_text(pilot, "/agent on copilot")
+            await pilot.press("enter")
+            await _wait_until(
+                pilot, lambda: app.agent_statuses.get("copilot") == "MISSING"
+            )
+            assert ("agent_toggle", "copilot", True) in actions.calls
+
+            # Disabling the active agent resets selection to auto.
+            prompt.focus()
+            await _type_text(pilot, "/agent opencode")
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: app.agent == "opencode")
+            prompt.focus()
+            await _type_text(pilot, "/agent off opencode")
+            await pilot.press("enter")
+            await _wait_until(
+                pilot,
+                lambda: app.agent_statuses.get("opencode") == "DISABLED"
+                and app.agent == "auto",
+            )
+
+    asyncio.run(scenario())
+
+
+def test_tui_adapter_list_and_badges_are_dynamic(tmp_path: Path):
+    tui = _tui()
+    ModalScreen, _Vertical, _Button, Input, OptionList = _textual_widgets()
+
+    class ThreeAgentActions(StubActions):
+        def detect_agents(self):
+            self.calls.append("detect_agents")
+            return [
+                _agent("opencode", True),
+                _agent("copilot", False),
+                _agent("cmdc", True),
+            ]
+
+    async def scenario() -> None:
+        actions = ThreeAgentActions()
+        actions.disabled = {"cmdc"}
+        app = tui.MeruTui(tmp_path, actions=actions)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_until(pilot, lambda: app.detected_ready)
+            hero = str(app.query_one("#hero-status").render())
+            assert "opencode READY" in hero
+            assert "copilot MISSING" in hero
+            assert "cmdc DISABLED" in hero
+
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            await _type_text(pilot, "/agent")
+            await pilot.press("enter")
+            await _wait_until(pilot, lambda: isinstance(app.screen, ModalScreen))
+            assert type(app.screen).__name__ == "AgentPickerScreen"
+            options = app.screen.query_one("#picker-options", OptionList)
+            assert options.option_count == 4
+            cmdc_label = str(options.get_option_at_index(3).prompt)
+            assert "cmdc" in cmdc_label and "DISABLED" in cmdc_label
 
     asyncio.run(scenario())

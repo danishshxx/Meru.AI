@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from meru.core.exceptions import ConfigError
 
@@ -31,6 +33,7 @@ _INT_FIELDS = {
 }
 _STR_FIELDS = {"state_dir", "default_agent"}
 _BOOL_FIELDS = {"use_worktree", "allow_agent_shell", "allow_package_json_test_script"}
+_AGENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def _as_bool(value: Any, field_name: str) -> bool:
@@ -87,6 +90,7 @@ class MeruConfig:
     verification_commands: list[list[str]] = field(default_factory=list)
     extra_exclude_patterns: list[str] = field(default_factory=list)
     allow_package_json_test_script: bool = False
+    disabled_agents: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         for name in _BOOL_FIELDS:
@@ -99,20 +103,15 @@ class MeruConfig:
                 raise ConfigError(f"{name} must be a string, got {value!r}")
         self.verification_commands = _normalise_commands(self.verification_commands)
         self.extra_exclude_patterns = _normalise_patterns(self.extra_exclude_patterns)
+        self.disabled_agents = _normalise_disabled_agents(self.disabled_agents)
 
     @classmethod
     def load(cls, root: Path) -> "MeruConfig":
-        root = root.resolve()
+        root = Path(root).expanduser().resolve()
         data: dict[str, Any] = {}
-        config_file = root / ".meru" / "config.json"
-        if config_file.is_file():
-            try:
-                loaded = json.loads(config_file.read_text(encoding="utf-8-sig"))
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
-                raise ConfigError(f"Cannot read {config_file}: {exc}") from exc
-            if not isinstance(loaded, dict):
-                raise ConfigError(f"{config_file} must contain a JSON object")
-            data = loaded
+        state = _safe_dot_meru(root)
+        config_file = state / "config.json"
+        data = _read_config_object(config_file)
 
         allowed = {f.name for f in fields(cls)}
         data = {k: v for k, v in data.items() if k in allowed}
@@ -156,6 +155,8 @@ class MeruConfig:
                 data[name] = _normalise_commands(value)
             elif name == "extra_exclude_patterns":
                 data[name] = _normalise_patterns(value)
+            elif name == "disabled_agents":
+                data[name] = _normalise_disabled_agents(value)
             else:
                 raise ConfigError(f"Unknown configuration field: {name}")
 
@@ -171,18 +172,44 @@ class MeruConfig:
         return config
 
     def state_path(self, root: Path) -> Path:
-        root = root.resolve()
-        candidate = Path(self.state_dir)
+        root = Path(root).expanduser().resolve()
+        candidate = Path(self.state_dir).expanduser()
         if not candidate.is_absolute():
             candidate = root / candidate
-        candidate = candidate.expanduser().resolve()
+        lexical = Path(os.path.abspath(str(candidate)))
         try:
-            candidate.relative_to(root)
+            lexical.relative_to(root)
         except ValueError as exc:
             raise ConfigError(
-                f"state_dir must stay inside the workspace: {candidate} is outside {root}"
+                f"state_dir must stay inside the workspace: {lexical} is outside {root}"
             ) from exc
-        return candidate
+        current = lexical
+        while True:
+            try:
+                if current.is_symlink():
+                    raise ConfigError(
+                        f"Refusing to use symlinked state directory: {current}"
+                    )
+            except OSError as exc:
+                raise ConfigError(f"Cannot inspect state directory {current}: {exc}") from exc
+            if current == root or current.parent == current:
+                break
+            current = current.parent
+        try:
+            resolved = lexical.resolve()
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"Invalid state_dir path: {lexical}") from exc
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise ConfigError(
+                f"state_dir must stay inside the workspace: {resolved} is outside {root}"
+            ) from exc
+        if os.path.normcase(str(resolved)) != os.path.normcase(str(lexical)):
+            raise ConfigError(
+                f"Refusing to use symlinked state directory: {lexical}"
+            )
+        return resolved
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -220,6 +247,149 @@ def _normalise_patterns(patterns: Any) -> list[str]:
     return result
 
 
+def _normalise_disabled_agents(agents: Any) -> list[str]:
+    if not isinstance(agents, list):
+        raise ConfigError("disabled_agents must be a list of agent names")
+    result: list[str] = []
+    for item in agents:
+        if not isinstance(item, str):
+            raise ConfigError("disabled_agents entries must be strings")
+        name = item.strip().lower()
+        if not name:
+            raise ConfigError("disabled_agents entries must be non-empty strings")
+        if not _AGENT_NAME_RE.fullmatch(name):
+            raise ConfigError(f"disabled_agents entry is not a valid agent name: {item!r}")
+        if name not in result:
+            result.append(name)
+    return result
+
+
+def _safe_dot_meru(root: Path) -> Path:
+    """Return ``<root>/.meru`` and reject symlinked/escaping state paths."""
+    root_path = Path(root).expanduser().resolve()
+    state = root_path / ".meru"
+    try:
+        if state.is_symlink():
+            raise ConfigError("Refusing to use symlinked .meru directory.")
+        if state.exists() and not state.is_dir():
+            raise ConfigError(f"{state} is not a directory.")
+        resolved = state.resolve()
+    except ConfigError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Cannot inspect state directory {state}: {exc}") from exc
+    try:
+        resolved.relative_to(root_path)
+    except ValueError as exc:
+        raise ConfigError("state_dir must stay inside the workspace.") from exc
+    if resolved != state:
+        raise ConfigError("Refusing to use symlinked .meru directory.")
+    return state
+
+
+def _read_config_object(path: Path) -> dict[str, Any]:
+    path = Path(path)
+    parent = path.parent
+    try:
+        if path.is_symlink():
+            raise ConfigError(f"Refusing to read symlinked config file: {path}")
+        if parent.is_symlink():
+            raise ConfigError(
+                f"Refusing to read config from symlinked directory: {parent}"
+            )
+        exists = path.exists()
+        if exists:
+            resolved_parent = parent.resolve()
+            resolved_path = path.resolve()
+            if resolved_path.parent != resolved_parent or resolved_path.name != path.name:
+                raise ConfigError(f"Config path escapes its state directory: {path}")
+    except ConfigError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Cannot inspect config path {path}: {exc}") from exc
+    if not exists:
+        return {}
+    try:
+        if not path.is_file():
+            raise ConfigError(f"{path} is not a regular file.")
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ConfigError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ConfigError(f"Cannot read {path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"{path} must contain a JSON object")
+    return loaded
+
+
+def _atomic_write_config(path: Path, text: str) -> None:
+    state = path.parent
+    try:
+        if path.is_symlink():
+            raise ConfigError(f"Refusing to write symlinked config file: {path}")
+        resolved_state = state.resolve()
+        resolved_path = path.resolve()
+        if resolved_path.parent != resolved_state or resolved_path.name != path.name:
+            raise ConfigError(f"Config path escapes its state directory: {path}")
+    except ConfigError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Cannot inspect config path {path}: {exc}") from exc
+    temp_path: Optional[Path] = None
+    try:
+        fd, temp_name = tempfile.mkstemp(
+            dir=str(state), prefix=".config.", suffix=".tmp"
+        )
+        temp_path = Path(temp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        temp_path = None
+    except OSError as exc:
+        raise ConfigError(f"Cannot write config {path}: {exc}") from exc
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+
+def set_agent_enabled(root: Path, agent_name: str, enabled: bool) -> list[str]:
+    """Enable or disable one agent in ``.meru/config.json``.
+
+    Other fields in the config file are preserved verbatim.  Returns the
+    normalised list of currently disabled agents.
+    """
+    if not isinstance(agent_name, str):
+        raise ConfigError("agent_name must be a string")
+    name = agent_name.strip().lower()
+    if not name or not _AGENT_NAME_RE.fullmatch(name):
+        raise ConfigError(f"Invalid agent name: {agent_name!r}")
+    root = Path(root).expanduser().resolve()
+    state = _safe_dot_meru(root)
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConfigError(f"Cannot create state directory {state}: {exc}") from exc
+    state = _safe_dot_meru(root)
+    path = state / "config.json"
+    data = _read_config_object(path)
+    disabled = _normalise_disabled_agents(data.get("disabled_agents", []))
+    if enabled:
+        disabled = [item for item in disabled if item != name]
+    elif name not in disabled:
+        disabled = [*disabled, name]
+    data["disabled_agents"] = disabled
+    _atomic_write_config(
+        path,
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+    )
+    return disabled
+
+
 def default_config_dict() -> dict[str, Any]:
     return {
         "_note": "Meru local orchestrator configuration. No secrets belong in this file.",
@@ -229,13 +399,25 @@ def default_config_dict() -> dict[str, Any]:
 
 def save_default_config(root: Path) -> tuple[Path, bool]:
     """Create .meru/config.json if absent. Returns (path, created)."""
-    state = MeruConfig().state_path(root)
-    state.mkdir(parents=True, exist_ok=True)
+    root = Path(root).expanduser().resolve()
+    state = _safe_dot_meru(root)
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConfigError(f"Cannot create state directory {state}: {exc}") from exc
+    state = _safe_dot_meru(root)
     path = state / "config.json"
-    if path.exists():
-        return path, False
-    path.write_text(
+    try:
+        if path.is_symlink():
+            raise ConfigError(f"Refusing to write symlinked config file: {path}")
+        if path.exists():
+            return path, False
+    except ConfigError:
+        raise
+    except OSError as exc:
+        raise ConfigError(f"Cannot inspect config path {path}: {exc}") from exc
+    _atomic_write_config(
+        path,
         json.dumps(default_config_dict(), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
     return path, True

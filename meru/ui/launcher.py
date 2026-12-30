@@ -16,23 +16,23 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from meru import __version__
 from meru.core.exceptions import MeruError
+from meru.core.redaction import SecretRedactor, redact_text
 from meru.ui.console import Console
 from meru.ui.live import truncate_line
 from meru.workspace.git_utils import git_snapshot
 
 MODES = ("plan", "build")
 
+_ACTION_COMMANDS = ("doctor", "scan", "report", "diff", "status", "apply", "clean")
+
 _SHORTCUTS = (
     "/agent",
     "/mode",
-    "/doctor",
-    "/scan",
-    "/report",
-    "/diff",
+    *("/" + name for name in _ACTION_COMMANDS),
     "/help",
     "/exit",
 )
@@ -90,8 +90,8 @@ def parse_command(line: str) -> Command:
     """Classify one launcher input line.
 
     Supported slash commands: ``/agent``, ``/mode``, ``/doctor``, ``/scan``,
-    ``/report``, ``/diff``, ``/clear``, ``/help``, ``/exit`` (``/quit`` is an
-    alias).
+    ``/report``, ``/diff``, ``/status``, ``/apply``, ``/clean``, ``/clear``,
+    ``/help``, ``/exit`` (``/quit`` is an alias).
     Anything not starting with ``/`` is free text for the active mode.
     """
     raw = (line or "").strip()
@@ -110,8 +110,8 @@ def parse_command(line: str) -> Command:
         return Command("help")
     if name in {"agent", "mode"}:
         return Command(name, argument, argument)
-    if name in {"doctor", "scan", "report", "diff", "clear"}:
-        return Command("action", name)
+    if name == "clear" or name in _ACTION_COMMANDS:
+        return Command("action", name, argument)
     return Command("unknown", name, argument)
 
 
@@ -187,14 +187,32 @@ def safe_banner_lines(console: Console) -> list[str]:
     return rows
 
 
-def agent_rows(console: Console, agents: list) -> list[str]:
-    """One compact row per verified adapter with a READY/MISSING badge."""
+def _agent_statuses(session: Session, agents: Sequence) -> dict[str, str]:
+    from meru.adapters.pool import compute_agent_statuses, fallback_statuses
+
+    try:
+        return compute_agent_statuses(session.root, None, agents)
+    except Exception:
+        return fallback_statuses(agents)
+
+
+def agent_rows(
+    console: Console,
+    agents: Sequence,
+    statuses: Optional[dict[str, str]] = None,
+) -> list[str]:
+    """One compact row per verified adapter with a dynamic status badge."""
+    from meru.adapters.pool import fallback_statuses, status_badge_color
+
+    resolved = statuses if statuses is not None else fallback_statuses(agents)
     rows: list[str] = []
     for info in agents:
-        if not info.adapter_available:
+        if not getattr(info, "adapter_available", False):
             continue
-        ready = bool(getattr(info, "usable", False))
-        badge = console.paint("READY", "green") if ready else console.paint("MISSING", "yellow")
+        status = resolved.get(info.name)
+        if not status:
+            status = "READY" if getattr(info, "usable", False) else "MISSING"
+        badge = console.paint(status, status_badge_color(status))
         version = getattr(info, "version", "") or "version unknown"
         rows.append(f"{info.name} {badge} {console.paint(version, 'dim')}")
     return rows
@@ -225,7 +243,7 @@ def render_home(
     branch = git.branch if getattr(git, "is_repo", False) else "not a git repo"
     console.write(f"{console.paint('#', 'cyan')} repo   {repo} {console.dot} {branch}")
 
-    adapters = agent_rows(console, agents)
+    adapters = agent_rows(console, agents, _agent_statuses(session, agents))
     if adapters:
         console.write(f"{console.paint('#', 'cyan')} agent  " + "  ".join(adapters))
     else:
@@ -247,14 +265,30 @@ def render_home(
     console.write(console.paint("Type a task, or /help for commands.", "dim"))
 
 
-def render_help(console: Console) -> None:
+def render_help(
+    console: Console,
+    agent_names: Optional[Sequence[str]] = None,
+) -> None:
+    if agent_names is None:
+        try:
+            from meru.adapters.registry import AgentRegistry
+
+            agent_names = AgentRegistry().adapter_names()
+        except Exception:
+            agent_names = []
+    names = [str(name) for name in agent_names if name]
+    usage = "|".join(names) if names else "agent"
     console.section("LAUNCHER HELP")
-    console.kv("/agent <opencode|copilot>", "switch the adapter for this session")
+    console.kv(f"/agent <{usage}>", "switch the adapter for this session")
+    console.kv("/agent on|off <name>", "enable or disable an agent in .meru/config.json")
     console.kv("/mode <plan|build>", "choose what plain text does")
+    console.kv("/status", "show agent pool, policy and worktree status")
     console.kv("/doctor", "full environment diagnostics")
     console.kv("/scan", "regenerate .meru/REPO_MAP.md")
     console.kv("/report", "show the latest run report")
     console.kv("/diff", "show the redacted diff from the latest run")
+    console.kv("/apply", "merge the latest run worktree into the current branch")
+    console.kv("/clean", "remove Meru worktrees safely")
     console.kv("/clear", "redraw this screen")
     console.kv("/help", "show this help")
     console.kv("/exit", "leave the launcher (or Ctrl-D)")
@@ -276,6 +310,10 @@ def _namespace(session: Session, **overrides) -> SimpleNamespace:
         "context_chars": None,
         "run": None,
         "stat": False,
+        "yes": False,
+        "keep_worktree": False,
+        "all": False,
+        "dry_run": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -310,28 +348,104 @@ def _default_verify_command(session: Session) -> str:
 
 
 def switch_agent(session: Session, name: str, console: Console) -> bool:
-    """Validate and apply ``/agent``. Returns False when the name is unusable."""
+    """Validate and apply ``/agent`` or ``/agent on|off <name>``.
+
+    Returns False when the request is rejected.  Disabled agents live in
+    ``.meru/config.json`` and are fail-closed until re-enabled.
+    """
     from meru.adapters.registry import AgentRegistry
+    from meru.config import MeruConfig, set_agent_enabled
     from meru.core.exceptions import MeruError as _MeruError
     from meru.orchestration.executor import SubprocessRunner
 
-    candidate = (name or "").strip().lower()
-    if not candidate:
-        console.warning(f"Current agent: {session.agent}. Usage: /agent <opencode|copilot>")
+    try:
+        registry = AgentRegistry(SubprocessRunner())
+        names = registry.adapter_names()
+    except (MeruError, OSError) as exc:
+        console.error(redact_text(str(exc), SecretRedactor()))
         return False
-    registry = AgentRegistry(SubprocessRunner())
+    usage = "|".join(names) if names else "agent"
+    parts = (name or "").strip().split()
+    if not parts:
+        console.warning(f"Current agent: {session.agent}. Usage: /agent <{usage}>")
+        return False
+    head = parts[0].lower()
+    if head in {"on", "off"}:
+        if len(parts) != 2:
+            console.error(f"Usage: /agent on|off <{usage}>")
+            return False
+        target = parts[1].lower()
+        if target not in names:
+            console.error(
+                f"No verified adapter for '{target}'. Verified adapters: "
+                + ", ".join(names)
+            )
+            return False
+        try:
+            set_agent_enabled(session.root, target, enabled=(head == "on"))
+        except (_MeruError, OSError) as exc:
+            console.error(redact_text(str(exc), SecretRedactor()))
+            return False
+        if head == "off" and session.agent.strip().lower() == target:
+            session.agent = "auto"
+        state = "enabled" if head == "on" else "disabled"
+        console.success(f"Agent '{target}' {state} in .meru/config.json.")
+        return True
+    if len(parts) != 1:
+        console.error(f"Usage: /agent <{usage}> or /agent on|off <{usage}>")
+        return False
+    candidate = head
     try:
         registry.get_adapter(candidate)
-    except _MeruError as exc:
-        console.error(str(exc))
+    except (_MeruError, OSError) as exc:
+        console.error(redact_text(str(exc), SecretRedactor()))
+        return False
+    try:
+        config = MeruConfig.load(session.root)
+        disabled = {str(item).strip().lower() for item in config.disabled_agents}
+    except (_MeruError, OSError) as exc:
+        console.error(redact_text(str(exc), SecretRedactor()))
+        return False
+    if candidate in disabled:
+        console.error(
+            f"Agent '{candidate}' is disabled in .meru/config.json. "
+            f"Enable with /agent on {candidate}."
+        )
         return False
     session.agent = candidate
     console.success(f"Agent set to {candidate} (this session only).")
     return True
 
 
-def run_action(session: Session, name: str, console: Console) -> int:
-    """Run one of the read-mostly subcommands inside the launcher."""
+def _worktree_action_options(name: str, argument: str) -> dict:
+    allowed = {
+        "apply": {"--yes": "yes", "--keep-worktree": "keep_worktree"},
+        "clean": {
+            "--yes": "yes",
+            "--dry-run": "dry_run",
+            "--all": "all",
+        },
+    }[name]
+    options: dict = {}
+    tokens = (argument or "").split()
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in allowed:
+            options[allowed[token]] = True
+        elif token == "--run":
+            if index + 1 >= len(tokens):
+                raise MeruError(f"{token} requires a run ID")
+            options["run"] = tokens[index + 1]
+            index += 1
+        else:
+            raise MeruError(f"Unknown option for /{name}: {token}")
+        index += 1
+    return options
+
+
+def run_action(session: Session, name: str, console: Console, argument: str = "") -> int:
+    """Run one of the subcommands inside the launcher."""
     from meru import cli
 
     if name == "doctor":
@@ -342,6 +456,12 @@ def run_action(session: Session, name: str, console: Console) -> int:
         return cli.cmd_report(_namespace(session))
     if name == "diff":
         return cli.cmd_diff(_namespace(session))
+    if name == "status":
+        return cli.cmd_status(_namespace(session))
+    if name in {"apply", "clean"}:
+        options = _worktree_action_options(name, argument)
+        namespace = _namespace(session, **options)
+        return cli.cmd_apply(namespace) if name == "apply" else cli.cmd_clean(namespace)
     return 0
 
 
@@ -409,10 +529,20 @@ def run_launcher(
             console.status("Bye.")
             return 0
         if command.kind == "help":
-            render_help(console)
+            names = [
+                info.name
+                for info in detected
+                if getattr(info, "adapter_available", False)
+            ]
+            render_help(console, names or None)
             continue
         if command.kind == "agent":
-            switch_agent(session, command.argument, console)
+            try:
+                switch_agent(session, command.argument, console)
+            except (MeruError, OSError) as exc:
+                console.error(
+                    "Error: " + redact_text(str(exc), SecretRedactor())
+                )
             continue
         if command.kind == "mode":
             if not command.argument:
@@ -430,15 +560,19 @@ def run_launcher(
                 redraw()
                 continue
             try:
-                run_action(session, command.value, console)
+                run_action(session, command.value, console, command.argument)
             except MeruError as exc:
-                console.error(f"Error: {exc}")
+                console.error(
+                    "Error: " + redact_text(str(exc), SecretRedactor())
+                )
             continue
         if command.kind == "text":
             try:
                 run_text(session, command.value, console)
             except MeruError as exc:
-                console.error(f"Error: {exc}")
+                console.error(
+                    "Error: " + redact_text(str(exc), SecretRedactor())
+                )
             except KeyboardInterrupt:
                 console.error("Interrupted.")
             continue

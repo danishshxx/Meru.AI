@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import sys
 from pathlib import Path
@@ -29,22 +30,27 @@ from meru.core.events import (
 from meru.core.exceptions import MeruError
 from meru.core.logger import configure_logging
 from meru.core.models import ApprovalRequest, Plan
-from meru.core.redaction import SecretRedactor, redact_text
+from meru.core.redaction import SecretRedactor, redact_text, redact_value
 from meru.orchestration.executor import SubprocessRunner
 from meru.orchestration.orchestrator import Orchestrator
 from meru.orchestration.planner import generate_plan, load_plan, render_plan_markdown, save_plan
+from meru.orchestration.policy import load_policy
 from meru.orchestration.verifier import detect_verification_commands
 from meru.reporting.diff_view import (
+    RUN_ID_RE,
     RunPathError,
     collect_run_diff,
+    find_latest_run_dir,
+    resolve_state_runs_dir,
     validate_run_directory,
 )
 from meru.reporting.report_generator import ReportGenerator, _redact_value
 from meru.ui import Console, LiveStatus, activity_from_output, summary_rows
 from meru.workspace.context_builder import build_context
-from meru.workspace.git_utils import git_snapshot
+from meru.workspace.git_utils import git_snapshot, worktree_base
 from meru.workspace.protection import Workspace
 from meru.workspace.scanner import scan_repository, write_repo_map, write_scan_metadata
+from meru.workspace.worktree_ops import apply_run_worktree, clean_worktrees
 
 _STAGE_TITLES = {
     STAGE_PREPARE: "PREPARE",
@@ -372,14 +378,15 @@ def _render_event(event: ProgressEvent, console: Console, live: LiveStatus) -> N
 
 
 def _print_report_notes(report, console: Console) -> None:
+    redactor = SecretRedactor()
     if report.warnings:
         console.section("WARNINGS")
         for warning in report.warnings:
-            console.warning(f"- {warning}")
+            console.warning("- " + redact_text(str(warning), redactor))
     if report.errors:
         console.section("ERRORS")
         for error in report.errors:
-            console.error(f"- {error}")
+            console.error("- " + redact_text(str(error), redactor))
     if report.manual_work:
         console.section("NEXT STEPS")
         for item in report.manual_work:
@@ -453,7 +460,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             manual_plan=args.manual_plan,
         )
     except MeruError as exc:
-        console.error(f"Error: {exc}")
+        console.error("Error: " + redact_text(str(exc), SecretRedactor()))
         return 1
     finally:
         live.stop()
@@ -504,7 +511,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             console.error("Error: report path escapes the run directory.")
             return 1
         if not markdown_path.is_file() and not json_path.is_file():
-            console.error(f"Error: report '{args.run}' not found in {run_dir}")
+            message = f"report '{args.run}' not found in {run_dir}"
+            console.error("Error: " + redact_text(message, SecretRedactor()))
             return 1
         try:
             if args.json:
@@ -570,6 +578,348 @@ def cmd_diff(args: argparse.Namespace) -> int:
             console.write(status)
             console.write()
         console.write(str(payload.get("diff") or "No uncommitted changes."))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# apply / clean / status
+# ---------------------------------------------------------------------------
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    root = _root(args)
+    console = _console(args)
+    redactor = SecretRedactor()
+    run_id = getattr(args, "run", None)
+    payload = apply_run_worktree(
+        root,
+        run_id=run_id,
+        yes=bool(getattr(args, "yes", False)),
+        keep_worktree=bool(getattr(args, "keep_worktree", False)),
+        redactor=redactor,
+    )
+    payload = redact_value(payload, redactor)
+    if getattr(args, "json", False):
+        _print_json(payload)
+        return 0 if payload.get("ok") else 1
+    if not payload.get("ok"):
+        message = str(payload.get("message") or payload.get("error") or "apply failed")
+        console.error("Error: " + redact_text(message, redactor))
+        return 1
+    console.section("APPLY")
+    console.kv("Run", str(payload.get("run_id") or ""))
+    console.kv("Branch", str(payload.get("branch") or ""))
+    console.kv("Worktree", str(payload.get("worktree_path") or ""))
+    console.kv("Merged", "yes" if payload.get("merged") else "no")
+    console.kv("Auto-committed", "yes" if payload.get("committed") else "no")
+    if payload.get("worktree_kept"):
+        console.kv("Worktree", "kept (--keep-worktree)")
+    else:
+        console.kv(
+            "Worktree removed",
+            "yes" if payload.get("worktree_removed") else "no",
+        )
+    console.kv("Branch deleted", "yes" if payload.get("branch_deleted") else "no")
+    console.status(redact_text(str(payload.get("message") or ""), redactor))
+    return 0
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    root = _root(args)
+    console = _console(args)
+    redactor = SecretRedactor()
+    payload = clean_worktrees(
+        root,
+        run_id=getattr(args, "run", None),
+        all_worktrees=bool(getattr(args, "all", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        yes=bool(getattr(args, "yes", False)),
+        redactor=redactor,
+    )
+    payload = redact_value(payload, redactor)
+    if getattr(args, "json", False):
+        _print_json(payload)
+        return 0 if payload.get("ok") else 1
+    if not payload.get("ok"):
+        message = str(payload.get("message") or payload.get("error") or "clean failed")
+        console.error("Error: " + redact_text(message, redactor))
+        return 1
+    targets = list(payload.get("targets") or [])
+    if getattr(args, "dry_run", False):
+        console.section("CLEAN (DRY RUN)")
+        if not targets:
+            console.status("No Meru worktrees found to clean.")
+            return 0
+        for target in targets:
+            console.step(f"{target.get('path')} ({target.get('branch') or 'detached'})")
+        console.status("No worktrees were removed.")
+        return 0
+    console.section("CLEAN")
+    for target in targets:
+        if target.get("removed"):
+            console.step(f"Removed {target.get('path')} ({target.get('branch') or 'detached'})")
+    console.kv("Worktrees removed", str(payload.get("removed_count", 0)))
+    deleted = payload.get("branch_deleted") or []
+    if deleted:
+        console.kv("Branches deleted", ", ".join(str(item) for item in deleted))
+    console.status(redact_text(str(payload.get("message") or ""), redactor))
+    return 0
+
+
+def _render_status_text(payload: dict[str, Any], redactor: SecretRedactor) -> str:
+    agents = payload.get("agents") or []
+    lines = ["MERU STATUS"]
+    for item in agents:
+        details = []
+        if item.get("version"):
+            details.append(str(item["version"]))
+        if item.get("auth_label"):
+            details.append(f"auth={item['auth_label']}")
+        suffix = "  " + " · ".join(details) if details else ""
+        lines.append(f"  {str(item.get('name', '')):<10} {item.get('status', 'MISSING'):<14}{suffix}")
+    if not agents:
+        lines.append("  No adapters registered.")
+    lines.append("")
+    policy = payload.get("policy") or {}
+    lines.append(
+        f"Policy: {'loaded' if policy.get('loaded') else 'none'} ({policy.get('path', '')})"
+    )
+    runs = payload.get("runs") or []
+    if runs:
+        latest = runs[-1]
+        lines.append(f"Latest run: {latest.get('run_id')} ({latest.get('status')})")
+        if latest.get("is_worktree"):
+            lines.append(
+                "Worktree: "
+                f"{latest.get('worktree_path')} "
+                + ("(exists)" if latest.get("worktree_exists") else "(missing)")
+            )
+        else:
+            lines.append("Worktree: none")
+    else:
+        lines.append("Latest run: none")
+    return redact_text("\n".join(lines), redactor)
+
+
+def _status_worktree_exists(root: Path, worktree_path: str) -> bool:
+    if not worktree_path:
+        return False
+    candidate = Path(worktree_path).expanduser()
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        base = worktree_base(root)
+        lexical = Path(os.path.abspath(str(candidate)))
+        relative = lexical.relative_to(base)
+        if not relative.parts:
+            return False
+        current = base
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        if candidate.is_symlink():
+            return False
+        resolved = candidate.resolve()
+        resolved.relative_to(base)
+    except (OSError, ValueError):
+        return False
+    if resolved == base:
+        return False
+    try:
+        return resolved.is_dir()
+    except OSError:
+        return False
+
+
+def build_status_payload(root: Path) -> dict[str, Any]:
+    from meru.adapters.registry import AgentRegistry
+    from meru.orchestration.flight_recorder import ProviderState
+    from meru.reporting.report_generator import ReportGenerator
+
+    root = Path(root).expanduser().resolve()
+    config = MeruConfig.load(root)
+    registry = AgentRegistry(SubprocessRunner(max_output_chars=config.max_output_chars))
+    disabled = {name.strip().lower() for name in getattr(config, "disabled_agents", [])}
+    agents: list[dict[str, Any]] = []
+    infos = registry.detect_all()
+    state = ProviderState(
+        config.state_path(root),
+        cooldown_seconds=getattr(config, "provider_cooldown_seconds", 900),
+    )
+    for info in infos:
+        if not getattr(info, "adapter_available", False):
+            continue
+        name = str(info.name)
+        if name.strip().lower() in disabled:
+            status = "DISABLED"
+        else:
+            remaining = state.remaining_seconds(name)
+            if remaining > 0:
+                minutes, seconds = divmod(max(1, int(round(remaining))), 60)
+                status = f"COOLDOWN [{minutes}m {seconds}s]"
+            elif getattr(info, "usable", False):
+                status = "READY"
+            else:
+                status = "MISSING"
+        agents.append(
+            {
+                "name": name,
+                "status": status,
+                "installed": bool(getattr(info, "installed", False)),
+                "version": str(getattr(info, "version", "") or ""),
+                "auth_status": str(getattr(info, "auth_status", "") or ""),
+                "auth_label": info.auth_label() if hasattr(info, "auth_label") else "",
+                "disabled": name.strip().lower() in disabled,
+                "notes": str(getattr(info, "notes", "") or ""),
+            }
+        )
+    try:
+        policy = load_policy(root)
+        policy_loaded = True
+        policy_summary = str(policy.to_dict() if hasattr(policy, "to_dict") else policy)
+    except ConfigError as exc:
+        policy_loaded = False
+        policy_summary = str(exc)
+    policy_payload: dict[str, Any] = {
+        "loaded": policy_loaded,
+        "path": str(config.state_path(root) / "policy.toml"),
+        "summary": policy_summary,
+        "is_empty": bool(getattr(policy, "is_empty", True)) if policy_loaded else True,
+    }
+    runs: list[dict[str, Any]] = []
+    try:
+        runs_dir = resolve_state_runs_dir(config, root)
+    except RunPathError:
+        runs_dir = None
+    if runs_dir is not None:
+        try:
+            entries = sorted(runs_dir.iterdir(), key=lambda path: path.name)
+        except OSError:
+            entries = []
+        for raw_entry in entries:
+            if not RUN_ID_RE.fullmatch(raw_entry.name):
+                continue
+            try:
+                if raw_entry.is_symlink() or not raw_entry.is_dir():
+                    continue
+                entry = validate_run_directory(
+                    root, config, raw_entry.name, require_exists=True
+                )
+            except (RunPathError, OSError, ValueError):
+                continue
+            report_path = entry / "report.json"
+            try:
+                if report_path.is_symlink() or not report_path.exists():
+                    continue
+                resolved_report = report_path.resolve()
+                if resolved_report.parent != entry or not resolved_report.is_file():
+                    continue
+                loaded = json.loads(resolved_report.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                loaded = {}
+            if not isinstance(loaded, dict):
+                loaded = {}
+            worktree = loaded.get("worktree")
+            if not isinstance(worktree, dict):
+                worktree = {}
+            created = worktree.get("created") is True
+            worktree_path = str(worktree.get("path") or "") if created else ""
+            branch = str(worktree.get("branch") or "") if created else ""
+            exists = _status_worktree_exists(root, worktree_path) if created else False
+            try:
+                updated_at = report_path.stat().st_mtime_ns
+            except OSError:
+                try:
+                    updated_at = entry.stat().st_mtime_ns
+                except OSError:
+                    updated_at = 0
+            runs.append(
+                {
+                    "run_id": entry.name,
+                    "status": str(loaded.get("status") or "unknown"),
+                    "is_worktree": created,
+                    "worktree_path": worktree_path,
+                    "worktree_exists": exists,
+                    "branch": branch,
+                    "updated_at": updated_at,
+                }
+            )
+    try:
+        latest_name = find_latest_run_dir(root, config).name
+    except RunPathError:
+        latest_name = ""
+    runs.sort(
+        key=lambda item: (
+            item.get("updated_at", 0),
+            item.get("run_id") == latest_name,
+        )
+    )
+    for item in runs:
+        item.pop("updated_at", None)
+    return {
+        "ok": True,
+        "root": str(root),
+        "mode": "auto",
+        "agents": agents,
+        "disabled_agents": sorted(disabled),
+        "policy": policy_payload,
+        "runs": runs,
+        "worktree_base": str(worktree_base(root)),
+        "config_file": str(config.state_path(root) / "config.json"),
+        "config_exists": (config.state_path(root) / "config.json").is_file(),
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = _root(args)
+    console = _console(args)
+    redactor = SecretRedactor()
+    try:
+        payload = build_status_payload(root)
+    except (MeruError, OSError, ValueError) as exc:
+        message = redact_text(str(exc), redactor)
+        if getattr(args, "json", False):
+            _print_json({"ok": False, "error": message, "message": message})
+            return 1
+        console.error("Error: " + message)
+        return 1
+    payload = redact_value(payload, redactor)
+    if getattr(args, "json", False):
+        _print_json(payload)
+        return 0
+    console.section("MERU STATUS")
+    for item in payload.get("agents") or []:
+        line = f"{item.get('name', ''):<10} {item.get('status', 'MISSING')}"
+        if item.get("version"):
+            line += f" ({item.get('version')})"
+        if item.get("auth_label"):
+            line += f" auth={item.get('auth_label')}"
+        console.step(line)
+    if not payload.get("agents"):
+        console.step("No adapters registered.")
+    console.section("POLICY")
+    policy = payload.get("policy") or {}
+    console.kv("policy.toml", "loaded" if policy.get("loaded") else "none")
+    if policy.get("path"):
+        console.kv("Path", str(policy["path"]))
+    console.section("RUNS")
+    runs = payload.get("runs") or []
+    if runs:
+        latest = runs[-1]
+        console.kv("Latest run", f"{latest.get('run_id')} ({latest.get('status')})")
+        if latest.get("is_worktree"):
+            console.kv(
+                "Worktree",
+                f"{latest.get('worktree_path')} "
+                + ("(exists)" if latest.get("worktree_exists") else "(missing)"),
+            )
+            console.kv("Worktree branch", str(latest.get("branch") or ""))
+        else:
+            console.kv("Worktree", "none (in-place run)")
+        console.kv("Total runs", str(len(runs)))
+    else:
+        console.kv("Latest run", "none")
     return 0
 
 
@@ -656,15 +1006,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     diff.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     diff.set_defaults(func=cmd_diff)
+
+    apply_cmd = sub.add_parser(
+        "apply",
+        help="Merge a run's worktree branch into the main checkout",
+    )
+    apply_cmd.add_argument("--run", help="Apply a specific run ID (default: latest)")
+    apply_cmd.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    apply_cmd.add_argument(
+        "--keep-worktree",
+        action="store_true",
+        help="Keep the worktree and branch after a successful merge",
+    )
+    apply_cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    apply_cmd.set_defaults(func=cmd_apply)
+
+    clean_cmd = sub.add_parser("clean", help="Remove Meru worktrees safely")
+    clean_cmd.add_argument("--run", help="Clean the worktree for a specific run ID")
+    clean_cmd.add_argument("--all", action="store_true", help="Remove all Meru worktrees")
+    clean_cmd.add_argument("--dry-run", action="store_true", help="List targets without deleting")
+    clean_cmd.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    clean_cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    clean_cmd.set_defaults(func=cmd_clean)
+
+    status_cmd = sub.add_parser("status", help="Show agent, policy and worktree status")
+    status_cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    status_cmd.set_defaults(func=cmd_status)
     return parser
 
 
 def _import_tui():
     """Lazily import the optional Textual UI.
 
-    Keeping this inside a function guarantees that none of the core
-    subcommands (doctor, init, scan, plan, build, report, diff) ever import
-    ``textual``.  Raises ``ImportError`` when the optional extra is absent.
+    Keep this inside a function guarantees that none of the core
+    subcommands (doctor, init, scan, plan, build, report, diff, apply, clean,
+    status) ever import ``textual``.  Raises ``ImportError`` when the optional
+    extra is absent.
     """
     import importlib
 
@@ -717,7 +1094,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         console.error("\nInterrupted.")
         return 130
     except MeruError as exc:
-        console.error(f"Error: {exc}")
+        console.error("Error: " + redact_text(str(exc), SecretRedactor()))
         return 1
 
 

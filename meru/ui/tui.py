@@ -28,6 +28,11 @@ from textual.widgets.option_list import Option
 from textual.worker import get_current_worker
 
 from meru import __version__
+from meru.adapters.pool import (
+    compute_agent_statuses,
+    fallback_statuses,
+    status_badge_color,
+)
 from meru.adapters.registry import AgentRegistry
 from meru.config import MeruConfig
 from meru.core.events import (
@@ -62,6 +67,7 @@ from meru.workspace.context_builder import build_context
 from meru.workspace.git_utils import git_snapshot
 from meru.workspace.protection import Workspace
 from meru.workspace.scanner import scan_repository, write_repo_map, write_scan_metadata
+from meru.workspace.worktree_ops import apply_run_worktree, clean_worktrees
 
 # ---------------------------------------------------------------------------
 # Palette & static content
@@ -78,15 +84,17 @@ _MUTED = "#94a3b8"
 _DIM = "#64748b"
 
 MODE_CHOICES = ("plan", "build")
-AGENT_CHOICES = ("auto", "opencode", "copilot")
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("agent", "Switch active coding agent (auto, opencode, copilot)"),
+    ("agent", "Switch active coding agent or enable/disable one"),
     ("mode", "Switch execution mode (plan, build)"),
+    ("status", "Show agent pool, policy, and worktree status"),
     ("doctor", "Inspect environment, Git, agents, and verification"),
     ("scan", "Scan repository & update .meru/REPO_MAP.md"),
     ("report", "Show latest run report summary"),
     ("diff", "Show redacted diff of the latest run"),
+    ("apply", "Merge the latest run worktree into the current branch"),
+    ("clean", "Remove Meru worktrees safely"),
     ("clear", "Reset screen to home view"),
     ("help", "Show available commands & shortcuts"),
     ("exit", "Exit Meru"),
@@ -190,15 +198,42 @@ def hero_logo() -> Text:
     return logo
 
 
-def _agent_status_map(agents: Sequence[AgentInfo]) -> dict[str, bool]:
-    status = {"opencode": False, "copilot": False}
+_STATUS_HEX = {
+    "green": _GREEN,
+    "red": _RED,
+    "yellow": _YELLOW,
+}
+
+
+def agent_choices(agents: Sequence[AgentInfo]) -> tuple[str, ...]:
+    """Return ``auto`` plus every registry adapter currently known."""
+    names = [
+        info.name for info in agents if getattr(info, "adapter_available", False)
+    ]
+    return ("auto", *names)
+
+
+def _agent_status_map(
+    agents: Sequence[AgentInfo],
+    statuses: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    resolved = dict(statuses) if statuses else fallback_statuses(agents)
+    result: dict[str, str] = {}
     for info in agents:
-        if info.name in status:
-            status[info.name] = bool(getattr(info, "usable", False))
-    return status
+        if not getattr(info, "adapter_available", False):
+            continue
+        result[info.name] = resolved.get(
+            info.name, "READY" if getattr(info, "usable", False) else "MISSING"
+        )
+    return result
 
 
-def hero_status_text(repo_name: str, branch: str, agents: Sequence[AgentInfo]) -> Text:
+def hero_status_text(
+    repo_name: str,
+    branch: str,
+    agents: Sequence[AgentInfo],
+    statuses: Optional[dict[str, str]] = None,
+) -> Text:
     text = Text(justify="center")
     text.append("repo ", style=f"bold {_ACCENT}")
     text.append(repo_name, style=_TEXT)
@@ -206,12 +241,15 @@ def hero_status_text(repo_name: str, branch: str, agents: Sequence[AgentInfo]) -
     text.append("branch ", style=f"bold {_ACCENT}")
     text.append(branch or "not a git repo", style=_TEXT)
     text.append("\n")
-    status = _agent_status_map(agents)
-    for index, name in enumerate(("opencode", "copilot")):
-        ready = status[name]
+    status_map = _agent_status_map(agents, statuses)
+    if not status_map:
+        text.append("no adapters detected", style=_MUTED)
+        return text
+    for index, (name, label) in enumerate(status_map.items()):
+        color = _STATUS_HEX.get(status_badge_color(label), _YELLOW)
         text.append(f"{name} ", style=_TEXT)
-        text.append("READY" if ready else "MISSING", style=f"bold {_GREEN if ready else _YELLOW}")
-        if index == 0:
+        text.append(label, style=f"bold {color}")
+        if index < len(status_map) - 1:
             text.append("   ", style=_DIM)
     return text
 
@@ -295,6 +333,12 @@ class TuiActions:
     def detect_agents(self) -> list[AgentInfo]:
         return list(self.registry().detect_all())
 
+    def agent_statuses(self, agents: Sequence[AgentInfo]) -> dict[str, str]:
+        try:
+            return compute_agent_statuses(self.root, self.config(), agents)
+        except Exception:
+            return fallback_statuses(agents)
+
     def default_verify_command(self) -> str:
         try:
             config = self.config()
@@ -311,6 +355,7 @@ class TuiActions:
         config = self.config()
         git = self.git()
         agents = self.detect_agents()
+        statuses = self.agent_statuses(agents)
         lines = [
             "MERU DOCTOR",
             f"Meru version: {__version__}",
@@ -327,9 +372,11 @@ class TuiActions:
         for info in agents:
             if not info.adapter_available:
                 continue
-            badge = "READY" if info.usable else "MISSING"
+            badge = statuses.get(
+                info.name, "READY" if info.usable else "MISSING"
+            )
             lines.append(
-                f"  {info.name:<10} {badge:<7} {info.version or 'version unknown'} "
+                f"  {info.name:<10} {badge:<16} {info.version or 'version unknown'} "
                 f"(auth={info.auth_label()})"
             )
         if not any(info.adapter_available for info in agents):
@@ -415,6 +462,86 @@ class TuiActions:
         lines.append(diff or "No uncommitted changes.")
         return redact_text("\n".join(lines), redactor)
 
+    def status_text(self) -> str:
+        from meru import cli
+
+        redactor = SecretRedactor()
+        payload = cli.build_status_payload(self.root)
+        return cli._render_status_text(payload, redactor)
+
+    def apply_text(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        keep_worktree: bool = False,
+    ) -> str:
+        redactor = SecretRedactor()
+        payload = apply_run_worktree(
+            self.root,
+            run_id=run_id,
+            yes=True,
+            keep_worktree=keep_worktree,
+            redactor=redactor,
+        )
+        if not payload.get("ok"):
+            message = str(
+                payload.get("message") or payload.get("error") or "apply failed"
+            )
+            return redact_text(f"APPLY FAILED\n{message}", redactor)
+        lines = [
+            "APPLY",
+            f"Run: {payload.get('run_id')}",
+            f"Branch: {payload.get('branch')}",
+            f"Merged: {'yes' if payload.get('merged') else 'no'}",
+            f"Auto-committed: {'yes' if payload.get('committed') else 'no'}",
+            f"Worktree removed: {'yes' if payload.get('worktree_removed') else 'no'}",
+            f"Branch deleted: {'yes' if payload.get('branch_deleted') else 'no'}",
+            str(payload.get("message") or ""),
+        ]
+        return redact_text("\n".join(lines), redactor)
+
+    def clean_text(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        all_worktrees: bool = False,
+        dry_run: bool = False,
+    ) -> str:
+        redactor = SecretRedactor()
+        payload = clean_worktrees(
+            self.root,
+            run_id=run_id,
+            all_worktrees=all_worktrees,
+            dry_run=dry_run,
+            yes=True,
+            redactor=redactor,
+        )
+        if not payload.get("ok"):
+            message = str(
+                payload.get("message") or payload.get("error") or "clean failed"
+            )
+            return redact_text(f"CLEAN FAILED\n{message}", redactor)
+        lines = ["CLEAN" + (" (DRY RUN)" if dry_run else "")]
+        for target in payload.get("targets") or []:
+            suffix = "removed" if target.get("removed") else "listed"
+            lines.append(
+                f"- {target.get('path')} ({target.get('branch') or 'detached'}): {suffix}"
+            )
+        lines.append(f"Worktrees removed: {payload.get('removed_count', 0)}")
+        deleted = payload.get("branch_deleted") or []
+        if deleted:
+            lines.append("Branches deleted: " + ", ".join(str(item) for item in deleted))
+        lines.append(str(payload.get("message") or ""))
+        return redact_text("\n".join(lines), redactor)
+
+    def set_agent_enabled(self, agent_name: str, enabled: bool) -> list[str]:
+        from meru.config import set_agent_enabled as _set
+
+        disabled = _set(self.root, agent_name, enabled)
+        if self._config is not None:
+            self._config.disabled_agents = list(disabled)
+        return disabled
+
     def run_build(
         self,
         request: str,
@@ -446,11 +573,11 @@ class TuiActions:
 # ---------------------------------------------------------------------------
 
 _MODAL_CSS = """
-AgentPickerScreen, ModePickerScreen, CommandPaletteScreen, BuildApprovalScreen {
+AgentPickerScreen, ModePickerScreen, CommandPaletteScreen, BuildApprovalScreen, ConfirmScreen {
     align: center middle;
     background: #020617 85%;
 }
-#picker-dialog, #palette-dialog, #approval-dialog {
+#picker-dialog, #palette-dialog, #approval-dialog, #confirm-dialog {
     height: auto;
     max-height: 90%;
     padding: 1 2;
@@ -466,11 +593,27 @@ AgentPickerScreen, ModePickerScreen, CommandPaletteScreen, BuildApprovalScreen {
     width: 88;
     max-width: 100%;
 }
-#picker-title, #palette-title, #approval-title {
+#confirm-dialog {
+    width: 72;
+    max-width: 100%;
+}
+#picker-title, #palette-title, #approval-title, #confirm-title {
     height: auto;
     color: #38bdf8;
     text-style: bold;
     margin-bottom: 1;
+}
+#confirm-body {
+    height: auto;
+    margin-bottom: 1;
+    color: #e2e8f0;
+}
+#confirm-buttons {
+    height: auto;
+    margin-top: 1;
+}
+#confirm-buttons Button {
+    margin-right: 2;
 }
 #picker-options, #palette-options {
     height: auto;
@@ -627,27 +770,30 @@ class AgentPickerScreen(ModalScreen[Optional[str]]):
     DEFAULT_CSS = _MODAL_CSS
     BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
 
-    def __init__(self, agents: Sequence[AgentInfo], current: str = "auto") -> None:
+    def __init__(
+        self,
+        agents: Sequence[AgentInfo],
+        current: str = "auto",
+        statuses: Optional[dict[str, str]] = None,
+    ) -> None:
         super().__init__()
         self._agents = list(agents)
         self._current = current
-        status = _agent_status_map(self._agents)
-        rows: list[tuple[str, str, Optional[bool]]] = [
+        status = _agent_status_map(self._agents, statuses)
+        rows: list[tuple[str, str, Optional[str]]] = [
             ("auto", "choose the first usable agent", None),
-            ("opencode", "opencode CLI adapter", status["opencode"]),
-            ("copilot", "GitHub Copilot CLI adapter", status["copilot"]),
         ]
+        for name, label in status.items():
+            rows.append((name, f"{name} CLI adapter", label))
         self._options: list[Option] = []
-        for name, description, ready in rows:
+        for name, description, status_label in rows:
             label = Text()
             label.append(f"{name:<10}", style=f"bold {_TEXT}")
-            if ready is None:
+            if status_label is None:
                 label.append("AUTO    ", style=f"bold {_ACCENT}")
             else:
-                label.append(
-                    "READY   " if ready else "MISSING ",
-                    style=f"bold {_GREEN if ready else _YELLOW}",
-                )
+                color = _STATUS_HEX.get(status_badge_color(status_label), _YELLOW)
+                label.append(f"{status_label:<14}", style=f"bold {color}")
             label.append(description, style=_MUTED)
             self._options.append(Option(label, id=name))
 
@@ -726,10 +872,13 @@ class CommandPaletteScreen(ModalScreen[Optional[str]]):
     _ACTIONS: tuple[tuple[str, str], ...] = (
         ("agent", "Switch agent..."),
         ("mode", "Switch mode..."),
+        ("status", "Show status"),
         ("doctor", "Run doctor"),
         ("scan", "Scan repository"),
         ("report", "Show latest report"),
         ("diff", "Show latest diff"),
+        ("apply", "Apply latest worktree..."),
+        ("clean", "Clean Meru worktrees..."),
         ("clear", "Clear screen (home)"),
         ("help", "Show help"),
         ("exit", "Exit Meru"),
@@ -765,6 +914,54 @@ class CommandPaletteScreen(ModalScreen[Optional[str]]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class ConfirmScreen(ModalScreen[bool]):
+    """Explicit confirmation modal for destructive/side-effecting TUI actions."""
+
+    DEFAULT_CSS = _MODAL_CSS
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    def __init__(
+        self,
+        title: str,
+        body: str,
+        *,
+        redactor: Optional[SecretRedactor] = None,
+    ) -> None:
+        super().__init__()
+        self._title = str(title)
+        self._body = str(body)
+        self.redactor = redactor or SecretRedactor()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm-dialog"):
+            yield Static(
+                redact_text(self._title, self.redactor),
+                id="confirm-title",
+                markup=False,
+            )
+            yield Static(
+                redact_text(self._body, self.redactor),
+                id="confirm-body",
+                markup=False,
+            )
+            with Horizontal(id="confirm-buttons"):
+                yield Button("Cancel", id="cancel", variant="default")
+                yield Button("Confirm", id="confirm", variant="error")
+
+    def on_mount(self) -> None:
+        self.query_one("#cancel", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "confirm":
+            self.dismiss(True)
+        elif event.button.id == "cancel":
+            self.dismiss(False)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
 
 
 class BuildApprovalScreen(ModalScreen[bool]):
@@ -899,6 +1096,7 @@ class MeruTui(App[int]):
         self.agent = "auto"
         self.view = "hero"
         self.agents: list[AgentInfo] = []
+        self.agent_statuses: dict[str, str] = {}
         self.git: Optional[GitSnapshot] = None
         self.verify_short = "auto-detect"
         self.detected_ready = False
@@ -1040,6 +1238,21 @@ class MeruTui(App[int]):
             verify = "auto-detect"
         self._call_ui(self._apply_detected, agents, git, verify, error)
 
+    def _compute_agent_statuses(self, agents: Sequence[AgentInfo]) -> dict[str, str]:
+        getter = getattr(self.actions, "agent_statuses", None)
+        try:
+            if callable(getter):
+                resolved = getter(agents)
+                if isinstance(resolved, dict):
+                    return {str(key): str(value) for key, value in resolved.items()}
+            return compute_agent_statuses(self.root_path, None, agents)
+        except Exception:
+            return fallback_statuses(agents)
+
+    def _refresh_agent_statuses(self) -> None:
+        self.agent_statuses = self._compute_agent_statuses(self.agents)
+        self._update_chrome()
+
     def _apply_detected(
         self,
         agents: list[AgentInfo],
@@ -1048,6 +1261,7 @@ class MeruTui(App[int]):
         error: str,
     ) -> None:
         self.agents = list(agents)
+        self.agent_statuses = self._compute_agent_statuses(self.agents)
         self.git = git
         self.verify_short = verify or "auto-detect"
         self.detected_ready = True
@@ -1074,7 +1288,12 @@ class MeruTui(App[int]):
         if self._hero_status is not None:
             if self.detected_ready:
                 self._hero_status.update(
-                    hero_status_text(self._repo_name(), self._branch_name(), self.agents)
+                    hero_status_text(
+                        self._repo_name(),
+                        self._branch_name(),
+                        self.agents,
+                        self.agent_statuses,
+                    )
                 )
             else:
                 self._hero_status.update(Text("detecting agents...", style=_MUTED))
@@ -1299,7 +1518,7 @@ class MeruTui(App[int]):
             else:
                 self._open_mode_picker()
         elif command.kind == "action":
-            self._execute_slash(command.value, "")
+            self._execute_slash(command.value, command.argument)
         else:
             self._ensure_session()
             self._append_log(f"Unknown command '/{command.value}'. Try /help.", _RED)
@@ -1323,6 +1542,8 @@ class MeruTui(App[int]):
                 self._set_mode(argument)
             else:
                 self._open_mode_picker()
+        elif name == "status":
+            self._start_simple_job("status", "Status", self.actions.status_text)
         elif name == "doctor":
             self._start_simple_job("doctor", "Doctor", self.actions.doctor_text)
         elif name == "scan":
@@ -1331,9 +1552,102 @@ class MeruTui(App[int]):
             self._start_simple_job("report", "Report", self.actions.report_text)
         elif name == "diff":
             self._start_simple_job("diff", "Diff", self.actions.diff_text)
+        elif name in {"apply", "clean"}:
+            self._confirm_and_run(name, argument)
         else:
             self._ensure_session()
             self._append_log(f"Unknown command '/{name}'. Try /help.", _RED)
+
+    def _parse_worktree_action(self, name: str, argument: str) -> Optional[dict]:
+        allowed = {
+            "apply": {"--keep-worktree": "keep_worktree"},
+            "clean": {"--dry-run": "dry_run", "--all": "all"},
+        }[name]
+        options: dict = {}
+        tokens = (argument or "").split()
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token in allowed:
+                options[allowed[token]] = True
+            elif token == "--run":
+                if index + 1 >= len(tokens):
+                    self._ensure_session()
+                    self._append_log(f"/{name}: --run requires a run ID", _RED)
+                    return None
+                options["run"] = tokens[index + 1]
+                index += 1
+            else:
+                self._ensure_session()
+                self._append_log(f"/{name}: unknown option '{token}'", _RED)
+                return None
+            index += 1
+        return options
+
+    def _confirm_and_run(self, name: str, argument: str) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        options = self._parse_worktree_action(name, argument)
+        if options is None:
+            return
+        if name == "apply":
+            title = "Confirm Apply"
+            body = (
+                "Merge the latest run's worktree branch into the current branch. "
+                "The worktree and meru/* branch are removed afterward unless "
+                "--keep-worktree is set."
+            )
+        else:
+            title = "Confirm Clean"
+            details = []
+            if options.get("all"):
+                details.append("all registered Meru worktrees")
+            elif options.get("run"):
+                details.append(f"the worktree for run {options['run']}")
+            else:
+                details.append("the latest run's worktree")
+            if options.get("dry_run"):
+                details.append("(dry run only)")
+            body = "Remove " + " ".join(details) + " and delete meru/* branches. This changes the local repository."
+
+        def handle(confirmed: Optional[bool]) -> None:
+            if not confirmed:
+                if self.view == "session":
+                    self._append_log(f"{name.capitalize()} cancelled.", _MUTED)
+                return
+            try:
+                self._start_confirmed_action(name, options)
+            except Exception:
+                # The app may be shutting down while the modal resolves.
+                return
+
+        self.push_screen(
+            ConfirmScreen(title, body, redactor=self.redactor),
+            handle,
+        )
+
+    def _start_confirmed_action(self, name: str, options: dict) -> None:
+        if name == "apply":
+            label = "Apply"
+            run_id = options.get("run")
+            keep = bool(options.get("keep_worktree"))
+
+            def fn() -> str:
+                return self.actions.apply_text(run_id=run_id, keep_worktree=keep)
+        else:
+            label = "Clean"
+            run_id = options.get("run")
+            all_worktrees = bool(options.get("all"))
+            dry_run = bool(options.get("dry_run"))
+
+            def fn() -> str:
+                return self.actions.clean_text(
+                    run_id=run_id,
+                    all_worktrees=all_worktrees,
+                    dry_run=dry_run,
+                )
+
+        self._start_simple_job(name, label, fn)
 
     def _show_help(self) -> None:
         self._ensure_session()
@@ -1356,8 +1670,26 @@ class MeruTui(App[int]):
     # ------------------------------------------------------------------
     # Mode / agent selection
     # ------------------------------------------------------------------
+    def _adapter_names(self) -> list[str]:
+        names = [
+            info.name
+            for info in self.agents
+            if getattr(info, "adapter_available", False)
+        ]
+        if not names and self.agent_statuses:
+            names = list(self.agent_statuses)
+        if not names:
+            try:
+                names = list(self.actions.registry().adapter_names())
+            except Exception:
+                names = []
+        return names
+
     def _open_agent_picker(self) -> None:
-        self.push_screen(AgentPickerScreen(self.agents, self.agent), self._on_agent_picked)
+        self.push_screen(
+            AgentPickerScreen(self.agents, self.agent, self.agent_statuses),
+            self._on_agent_picked,
+        )
 
     def _on_agent_picked(self, result: Optional[str]) -> None:
         if result:
@@ -1371,11 +1703,70 @@ class MeruTui(App[int]):
             self._set_mode(result)
 
     def _set_agent(self, value: str) -> None:
-        candidate = (value or "").strip().lower()
-        if candidate not in AGENT_CHOICES:
+        raw = (value or "").strip()
+        parts = raw.split()
+        names = self._adapter_names()
+        choices = "auto" + (", " + ", ".join(names) if names else "")
+        if not parts:
             self._ensure_session()
             self._append_log(
-                f"Unknown agent '{value}'. Use auto, opencode, or copilot.", _RED
+                f"Unknown agent '{value}'. Use {choices}.", _RED
+            )
+            return
+        head = parts[0].lower()
+        if head in {"on", "off"}:
+            if len(parts) != 2:
+                self._ensure_session()
+                self._append_log(
+                    f"Usage: /agent on|off <{ '|'.join(names) or 'agent' }>", _RED
+                )
+                return
+            target = parts[1].lower()
+            if target not in names:
+                self._ensure_session()
+                self._append_log(
+                    f"Unknown agent '{target}'. Use {choices}.", _RED
+                )
+                return
+            enabled = head == "on"
+            setter = getattr(self.actions, "set_agent_enabled", None)
+            if not callable(setter):
+                self._ensure_session()
+                self._append_log("Agent pool control is unavailable.", _RED)
+                return
+            try:
+                setter(target, enabled)
+            except Exception as exc:
+                self._ensure_session()
+                self._append_log(
+                    redact_text(f"Agent update failed: {exc}", self.redactor), _RED
+                )
+                return
+            if not enabled and self.agent.lower() == target:
+                self.agent = "auto"
+            self._refresh_agent_statuses()
+            if self.view == "session":
+                state = "enabled" if enabled else "disabled"
+                self._append_log(f"Agent '{target}' {state}.", _GREEN)
+            return
+        if len(parts) != 1:
+            self._ensure_session()
+            self._append_log(f"Usage: /agent <{choices}>", _RED)
+            return
+        candidate = head
+        allowed = set(names) | {"auto"}
+        if candidate not in allowed:
+            self._ensure_session()
+            self._append_log(
+                f"Unknown agent '{value}'. Use {choices}.", _RED
+            )
+            return
+        if candidate != "auto" and self.agent_statuses.get(candidate) == "DISABLED":
+            self._ensure_session()
+            self._append_log(
+                f"Agent '{candidate}' is disabled in .meru/config.json. "
+                f"Enable with /agent on {candidate}.",
+                _RED,
             )
             return
         self.agent = candidate

@@ -278,3 +278,250 @@ def test_build_dispatch_never_auto_approves(monkeypatch, tmp_path: Path):
     launcher.run_text(session, "do it", console)
     assert captured["yes"] is False
     assert captured["agent"] == "copilot"
+
+
+# ---------------------------------------------------------------------------
+# One-shot v0.2: status/apply/clean, pool control, dynamic adapters
+# ---------------------------------------------------------------------------
+
+
+def test_parse_command_supports_status_apply_clean_with_arguments():
+    status = parse_command("/status")
+    assert status.kind == "action"
+    assert status.value == "status"
+    assert status.argument == ""
+
+    apply = parse_command("/apply --yes --keep-worktree --run 20260101-120000-abcdef")
+    assert apply.kind == "action"
+    assert apply.value == "apply"
+    assert apply.argument == "--yes --keep-worktree --run 20260101-120000-abcdef"
+
+    clean = parse_command("/CLEAN --all --dry-run")
+    assert clean.kind == "action"
+    assert clean.value == "clean"
+    assert clean.argument == "--all --dry-run"
+
+
+def test_launcher_help_and_rows_are_dynamic():
+    from meru.ui import Console
+
+    out = io.StringIO()
+    console = Console(stream=out, force_color=False, ascii_only=True)
+    launcher.render_help(console, ["cmdc", "copilot", "opencode"])
+    text = out.getvalue()
+    assert "/agent <cmdc|copilot|opencode>" in text
+    assert "/agent on|off <name>" in text
+    assert "/status" in text and "/apply" in text and "/clean" in text
+
+    rows_out = io.StringIO()
+    rows_console = Console(stream=rows_out, force_color=False, ascii_only=True)
+    rows = launcher.agent_rows(
+        rows_console,
+        [
+            FakeAgentInfo("cmdc", True, "1.100.3"),
+            FakeAgentInfo("copilot", True, "1.0.0"),
+            FakeAgentInfo("opencode", False, ""),
+        ],
+        {
+            "cmdc": "COOLDOWN [1m 5s]",
+            "copilot": "DISABLED",
+            "opencode": "MISSING",
+        },
+    )
+    joined = "\n".join(rows)
+    assert "cmdc" in joined and "COOLDOWN [1m 5s]" in joined
+    assert "copilot" in joined and "DISABLED" in joined
+    assert "opencode" in joined and "MISSING" in joined
+    for row in rows:
+        for marker in ("\x1b[", "\u2588"):
+            assert marker not in row
+
+
+def test_switch_agent_supports_cmdc_and_disabled_fail_closed(tmp_path: Path):
+    from meru.config import MeruConfig
+    from meru.ui import Console
+
+    err = io.StringIO()
+    out = io.StringIO()
+    console = Console(stream=out, error_stream=err, force_color=False)
+    session = Session(root=tmp_path, agent="auto")
+
+    assert switch_agent(session, "cmdc", console) is True
+    assert session.agent == "cmdc"
+
+    assert switch_agent(session, "off cmdc", console) is True
+    assert session.agent == "auto"
+    assert MeruConfig.load(tmp_path).disabled_agents == ["cmdc"]
+
+    err.truncate(0)
+    err.seek(0)
+    assert switch_agent(session, "cmdc", console) is False
+    assert session.agent == "auto"
+    message = err.getvalue()
+    assert (
+        "Agent 'cmdc' is disabled in .meru/config.json. Enable with /agent on cmdc."
+        in message
+    )
+
+    assert switch_agent(session, "on cmdc", console) is True
+    assert MeruConfig.load(tmp_path).disabled_agents == []
+    assert switch_agent(session, "cmdc", console) is True
+    assert session.agent == "cmdc"
+
+
+def test_switch_agent_on_off_rejects_bad_usage_and_unknown_name(tmp_path: Path):
+    from meru.ui import Console
+
+    err = io.StringIO()
+    console = Console(stream=io.StringIO(), error_stream=err, force_color=False)
+    session = Session(root=tmp_path, agent="auto")
+
+    assert switch_agent(session, "off", console) is False
+    assert switch_agent(session, "off nope", console) is False
+    assert switch_agent(session, "on nope", console) is False
+    assert session.agent == "auto"
+    assert "Usage: /agent on|off" in err.getvalue()
+    assert "No verified adapter for 'nope'" in err.getvalue()
+
+
+def test_run_action_dispatches_status_apply_clean_flags(monkeypatch, tmp_path: Path):
+    from meru import cli
+    from meru.ui import Console
+
+    captured: list[tuple[str, object]] = []
+
+    def fake_status(args):
+        captured.append(("status", args))
+        return 0
+
+    def fake_apply(args):
+        captured.append(("apply", args))
+        return 0
+
+    def fake_clean(args):
+        captured.append(("clean", args))
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_status", fake_status)
+    monkeypatch.setattr(cli, "cmd_apply", fake_apply)
+    monkeypatch.setattr(cli, "cmd_clean", fake_clean)
+
+    console = Console(stream=io.StringIO(), error_stream=io.StringIO(), force_color=False)
+    session = Session(root=tmp_path, agent="auto")
+    assert launcher.run_action(session, "status", console) == 0
+    assert (
+        launcher.run_action(
+            session, "apply", console, "--yes --keep-worktree --run 20260101-120000-abcdef"
+        )
+        == 0
+    )
+    assert launcher.run_action(session, "clean", console, "--all --dry-run") == 0
+
+    kinds = [kind for kind, _ in captured]
+    assert kinds == ["status", "apply", "clean"]
+    status_args = captured[0][1]
+    assert status_args.root == str(tmp_path)
+    assert status_args.json is False
+    apply_args = captured[1][1]
+    assert apply_args.yes is True
+    assert apply_args.keep_worktree is True
+    assert apply_args.run == "20260101-120000-abcdef"
+    clean_args = captured[2][1]
+    assert clean_args.all is True
+    assert clean_args.dry_run is True
+    assert clean_args.yes is False
+
+
+def test_run_action_rejects_unknown_worktree_option(tmp_path: Path):
+    from meru.core.exceptions import MeruError
+    from meru.ui import Console
+
+    console = Console(stream=io.StringIO(), error_stream=io.StringIO(), force_color=False)
+    session = Session(root=tmp_path, agent="auto")
+    with pytest.raises(MeruError, match="Unknown option"):
+        launcher.run_action(session, "clean", console, "--bogus")
+    with pytest.raises(MeruError, match="requires a run ID"):
+        launcher.run_action(session, "apply", console, "--run")
+
+
+def test_launcher_status_dispatch_and_error_redaction(monkeypatch, tmp_path: Path):
+    from meru import cli
+    from meru.core.exceptions import MeruError
+    from meru.ui import Console
+
+    secret = "sk-" + "Q7w8" * 10
+    monkeypatch.setattr(launcher, "_default_verify_command", lambda session: "none")
+    calls: list[str] = []
+
+    def fake_status(args):
+        calls.append("status")
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_status", fake_status)
+    out = io.StringIO()
+    err = io.StringIO()
+    console = Console(stream=out, error_stream=err, force_color=False)
+    lines = iter(["/status", "/exit"])
+    code = run_launcher(
+        tmp_path, console, input_func=lambda _p="": next(lines), agents=[]
+    )
+    assert code == 0
+    assert calls == ["status"]
+
+    def broken_status(args):
+        raise MeruError(f"boom {secret}")
+
+    monkeypatch.setattr(cli, "cmd_status", broken_status)
+    err.truncate(0)
+    err.seek(0)
+    lines = iter(["/status", "/exit"])
+    code = run_launcher(
+        tmp_path, console, input_func=lambda _p="": next(lines), agents=[]
+    )
+    assert code == 0
+    text = err.getvalue()
+    assert secret not in text
+    assert "[REDACTED]" in text
+
+
+def test_switch_agent_redacts_oserror_from_config_write(monkeypatch, tmp_path: Path):
+    import meru.config as config_module
+    from meru.ui import Console
+
+    secret = "sk-" + "R4d5" * 10
+    err = io.StringIO()
+    console = Console(stream=io.StringIO(), error_stream=err, force_color=False)
+    session = Session(root=tmp_path, agent="auto")
+
+    def boom(root, agent_name, enabled):
+        raise OSError(f"disk full at {secret}")
+
+    monkeypatch.setattr(config_module, "set_agent_enabled", boom)
+    assert switch_agent(session, "off opencode", console) is False
+    assert session.agent == "auto"
+    text = err.getvalue()
+    assert secret not in text
+    assert "[REDACTED]" in text
+
+
+def test_run_launcher_catches_agent_oserror_and_redacts(monkeypatch, tmp_path: Path):
+    from meru.ui import Console
+
+    secret = "sk-" + "T6e7" * 10
+    monkeypatch.setattr(launcher, "_default_verify_command", lambda session: "none")
+
+    def boom(session, name, console):
+        raise OSError(f"broken {secret}")
+
+    monkeypatch.setattr(launcher, "switch_agent", boom)
+    out = io.StringIO()
+    err = io.StringIO()
+    console = Console(stream=out, error_stream=err, force_color=False)
+    lines = iter(["/agent opencode", "/exit"])
+    code = run_launcher(
+        tmp_path, console, input_func=lambda _p="": next(lines), agents=[]
+    )
+    assert code == 0
+    text = err.getvalue()
+    assert secret not in text
+    assert "[REDACTED]" in text

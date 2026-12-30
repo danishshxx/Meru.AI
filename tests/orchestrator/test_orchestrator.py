@@ -278,12 +278,17 @@ def test_explicit_no_worktree_still_runs_in_place(tmp_path: Path):
     assert (repo / "changed.txt").is_file()
 
 
-def test_prompt_path_guard_rejects_traversal_and_symlink_escape(tmp_path: Path):
+def test_prompt_path_guard_rejects_traversal_and_invalid_task_ids(tmp_path: Path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     for task_id in ("../escape", "T1/../../escape", "T.1", "T1\n"):
         with pytest.raises(PlanValidationError):
             Orchestrator._prompt_path(run_dir, task_id, 1)
+
+
+def test_prompt_path_guard_rejects_symlink_escape(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
     prompts = run_dir / "prompts"

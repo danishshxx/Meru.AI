@@ -76,3 +76,18 @@ class SecretRedactor:
 
 def redact_text(text: str | None, redactor: SecretRedactor | None = None) -> str:
     return (redactor or SecretRedactor()).redact(text)
+
+
+def redact_value(value, redactor: SecretRedactor | None = None):
+    """Recursively redact strings and dictionary keys in a JSON-like value."""
+    active = redactor or SecretRedactor()
+    if isinstance(value, str):
+        return active.redact(value)
+    if isinstance(value, dict):
+        return {
+            active.redact(str(key)): redact_value(item, active)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_value(item, active) for item in value]
+    return value
