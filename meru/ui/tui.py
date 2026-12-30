@@ -2,7 +2,7 @@
 
 This module is imported lazily *only* when ``meru`` is invoked without a
 subcommand on an interactive terminal.  Core subcommands (``doctor``, ``init``,
-``scan``, ``plan``, ``build``, ``report``) never import Textual, and the
+``scan``, ``plan``, ``build``, ``report``, ``diff``) never import Textual, and the
 standard-library launcher in :mod:`meru.ui.launcher` remains the fallback when
 Textual is not installed or when ``--no-tui`` is passed.
 
@@ -51,6 +51,7 @@ from meru.orchestration.executor import SubprocessRunner
 from meru.orchestration.orchestrator import Orchestrator
 from meru.orchestration.planner import generate_plan, render_plan_markdown, save_plan
 from meru.orchestration.verifier import detect_verification_commands
+from meru.reporting.diff_view import collect_run_diff
 from meru.reporting.report_generator import ReportGenerator
 from meru.ui.activity import activity_from_output
 from meru.ui.console import Console
@@ -85,6 +86,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("doctor", "Inspect environment, Git, agents, and verification"),
     ("scan", "Scan repository & update .meru/REPO_MAP.md"),
     ("report", "Show latest run report summary"),
+    ("diff", "Show redacted diff of the latest run"),
     ("clear", "Reset screen to home view"),
     ("help", "Show available commands & shortcuts"),
     ("exit", "Exit Meru"),
@@ -394,6 +396,24 @@ class TuiActions:
         if markdown is None:
             return "No report found. Run a build first."
         return markdown
+
+    def diff_text(self) -> str:
+        redactor = SecretRedactor()
+        payload = collect_run_diff(self.root)
+        if not payload.get("ok"):
+            message = str(payload.get("message") or "No diff available.")
+            return redact_text(message, redactor)
+        lines = [
+            f"Run: {payload.get('run_id')}",
+            f"Workspace: {payload.get('workspace_root')}",
+        ]
+        status = str(payload.get("status") or "").strip()
+        if status:
+            lines.append("Status:")
+            lines.append(status)
+        diff = str(payload.get("diff") or "").strip()
+        lines.append(diff or "No uncommitted changes.")
+        return redact_text("\n".join(lines), redactor)
 
     def run_build(
         self,
@@ -709,6 +729,7 @@ class CommandPaletteScreen(ModalScreen[Optional[str]]):
         ("doctor", "Run doctor"),
         ("scan", "Scan repository"),
         ("report", "Show latest report"),
+        ("diff", "Show latest diff"),
         ("clear", "Clear screen (home)"),
         ("help", "Show help"),
         ("exit", "Exit Meru"),
@@ -890,6 +911,7 @@ class MeruTui(App[int]):
         self._job_lock = threading.Lock()
         self._job_seq = 0
         self._active_job_id: Optional[int] = None
+        self._last_job_id = 0
         self._last_activity = ""
         self._slash_visible = False
         self._slash_matches: list[tuple[str, str]] = []
@@ -1307,6 +1329,8 @@ class MeruTui(App[int]):
             self._start_simple_job("scan", "Scan", self.actions.scan_text)
         elif name == "report":
             self._start_simple_job("report", "Report", self.actions.report_text)
+        elif name == "diff":
+            self._start_simple_job("diff", "Diff", self.actions.diff_text)
         else:
             self._ensure_session()
             self._append_log(f"Unknown command '/{name}'. Try /help.", _RED)
@@ -1442,15 +1466,24 @@ class MeruTui(App[int]):
         if self._worker_is_cancelled():
             return
         self._call_ui(self._begin_job, job_id, f"build: {request}")
+
+        def on_event(event: ProgressEvent) -> None:
+            if self._worker_is_cancelled() or job_id != self._active_job_id:
+                return
+            self._call_ui(self._handle_event, event)
+
+        def on_output(stream: str, text: str) -> None:
+            if self._worker_is_cancelled() or job_id != self._active_job_id:
+                return
+            self._call_ui(self._handle_agent_output, stream, text)
+
         try:
             report = self.actions.run_build(
                 request,
                 agent=self.agent,
                 approve=self._approve_threadsafe,
-                on_event=lambda event: self._call_ui(self._handle_event, event),
-                on_output=lambda stream, text: self._call_ui(
-                    self._handle_agent_output, stream, text
-                ),
+                on_event=on_event,
+                on_output=on_output,
             )
         except Exception as exc:
             if self._worker_is_cancelled():
@@ -1512,6 +1545,11 @@ class MeruTui(App[int]):
         return decision["approved"]
 
     def _begin_job(self, job_id: int, label: str) -> None:
+        if job_id < self._last_job_id:
+            return
+        if self._active_job_id is not None and job_id < self._active_job_id:
+            return
+        self._last_job_id = max(self._last_job_id, job_id)
         self._active_job_id = job_id
         self.worker_active = True
         self._worker_started = time.monotonic()

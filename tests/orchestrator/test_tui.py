@@ -74,6 +74,7 @@ class StubActions:
         self.plan_output = "PLAN: generated deterministically\nT1 implement the request"
         self.scan_output = "SCAN COMPLETE\nfake scan output"
         self.report_output = "REPORT\nfake latest report"
+        self.diff_output = "DIFF\nfake latest diff"
 
     def detect_agents(self) -> list[AgentInfo]:
         self.calls.append("detect_agents")
@@ -100,6 +101,10 @@ class StubActions:
     def report_text(self) -> str:
         self.calls.append("report")
         return self.report_output
+
+    def diff_text(self) -> str:
+        self.calls.append("diff")
+        return self.diff_output
 
     def run_build(self, request: str, **kwargs: Any) -> RunReport:  # pragma: no cover
         raise AssertionError("build must never be executed by the plain stub")
@@ -152,6 +157,7 @@ def test_filter_slash_commands_matches_prefixes_only():
         "doctor",
         "scan",
         "report",
+        "diff",
         "clear",
         "help",
         "exit",
@@ -226,22 +232,24 @@ def test_slash_popup_opens_and_filters_in_real_time(tmp_path: Path):
             options = app.query_one("#slash-options", OptionList)
             assert popup.display is True
             assert app._slash_visible is True
-            assert options.option_count == 8
+            assert options.option_count == 9
             assert [name for name, _ in app._slash_matches] == [
                 "agent",
                 "mode",
                 "doctor",
                 "scan",
                 "report",
+                "diff",
                 "clear",
                 "help",
                 "exit",
             ]
             labels = [
-                str(options.get_option_at_index(index).prompt) for index in range(8)
+                str(options.get_option_at_index(index).prompt) for index in range(9)
             ]
             assert "/agent" in labels[0] and "Switch active coding agent" in labels[0]
-            assert "/exit" in labels[7] and "Exit Meru" in labels[7]
+            assert "/diff" in labels[5] and "redacted diff" in labels[5]
+            assert "/exit" in labels[8] and "Exit Meru" in labels[8]
 
             await pilot.press("down")
             await pilot.pause()
@@ -409,6 +417,40 @@ def test_doctor_runs_in_background_and_switches_to_session_view(tmp_path: Path):
             assert "]:" in active or ":0" in active or ":1" in active
             app._end_job(demo_id)
             assert "IDLE" in str(app.query_one("#sidebar-worker").render())
+
+    asyncio.run(scenario())
+
+
+def test_diff_slash_command_renders_redacted_diff_in_session(tmp_path: Path):
+    tui = _tui()
+    _modal, _Vertical, _Button, Input, OptionList = _textual_widgets()
+
+    async def scenario() -> None:
+        actions = StubActions()
+        actions.diff_output = f"DIFF\nleaked {SECRET}\n+ added line"
+        app = tui.MeruTui(tmp_path, actions=actions)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_until(pilot, lambda: app.detected_ready)
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            await _type_text(pilot, "/diff")
+            await pilot.pause()
+            options = app.query_one("#slash-options", OptionList)
+            assert options.option_count == 1
+            assert [name for name, _ in app._slash_matches] == ["diff"]
+            assert "/diff" in str(options.get_option_at_index(0).prompt)
+            await pilot.press("enter")
+            await _wait_until(
+                pilot,
+                lambda: actions.calls.count("diff") == 1
+                and not app.worker_active
+                and "Diff complete." in "\n".join(app.log_entries),
+            )
+            assert app.view == "session"
+            joined = "\n".join(app.log_entries)
+            assert "DIFF" in joined and "+ added line" in joined
+            assert SECRET not in joined
+            assert "[REDACTED]" in joined
 
     asyncio.run(scenario())
 
@@ -616,7 +658,7 @@ def test_hero_sidebar_footer_and_command_palette(tmp_path: Path):
             await _wait_until(pilot, lambda: isinstance(app.screen, ModalScreen))
             assert type(app.screen).__name__ == "CommandPaletteScreen"
             palette = app.screen.query_one("#palette-options", OptionList)
-            assert palette.option_count == 8
+            assert palette.option_count == 9
             await pilot.press("escape")
             await _wait_until(pilot, lambda: not isinstance(app.screen, ModalScreen))
 
@@ -910,3 +952,142 @@ def test_quit_while_build_approval_open_denies_cleanly(tmp_path: Path):
         assert not (repo / "changed.txt").exists()
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=20.0))
+
+
+# ---------------------------------------------------------------------------
+# 9. Audit regression: stale job tokens and worker callback gating
+# ---------------------------------------------------------------------------
+
+
+def test_begin_job_ignores_stale_job_id(tmp_path: Path):
+    tui = _tui()
+
+    async def scenario() -> None:
+        app = tui.MeruTui(tmp_path, actions=StubActions())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_until(pilot, lambda: app.detected_ready)
+            app._ensure_session()
+            newer = app._new_job_id()
+            older = newer - 1
+            app._begin_job(newer, "newer job")
+            assert app._active_job_id == newer
+            assert app._worker_label == "newer job"
+
+            # A late callback from an older job must not replace active state.
+            app._begin_job(older, "older job")
+            assert app._active_job_id == newer
+            assert app.worker_active is True
+            assert app._worker_label == "newer job"
+            app._end_job(older)
+            assert app._active_job_id == newer
+            assert app.worker_active is True
+
+            app._end_job(newer)
+            assert app._active_job_id is None
+            assert app.worker_active is False
+
+            # After the newer job finished, a late callback from the older
+            # worker must still be rejected by the high-water mark.
+            app._begin_job(older, "late older job")
+            assert app._active_job_id is None
+            assert app.worker_active is False
+            assert app._last_job_id == newer
+
+    asyncio.run(scenario())
+
+
+def test_build_worker_callbacks_ignored_when_stale_or_cancelled(
+    tmp_path: Path, monkeypatch
+):
+    tui = _tui()
+    from meru.core.events import KIND_WARNING, STAGE_EXECUTE, ProgressEvent
+
+    class CapturingBuildActions(StubActions):
+        def __init__(self) -> None:
+            super().__init__()
+            self.app: Any = None
+            self.captured: dict[str, Any] = {}
+            self.active_log = ""
+            self.stale_added = 0
+            self.report = RunReport(
+                run_id="20260101-000000-abcdef",
+                request="req",
+                status="success",
+                started_at="now",
+                finished_at="now",
+                duration_seconds=1.0,
+                repo_root=str(tmp_path),
+                workspace_root=str(tmp_path),
+                state_dir=".meru",
+            )
+
+        def run_build(self, request: str, **kwargs: Any) -> RunReport:
+            self.captured.update(kwargs)
+            on_event = kwargs["on_event"]
+            on_output = kwargs["on_output"]
+            on_event(
+                ProgressEvent(
+                    stage=STAGE_EXECUTE,
+                    kind=KIND_WARNING,
+                    message="active warning",
+                )
+            )
+            on_output("stderr", f"active output {SECRET}")
+            self.active_log = "\n".join(self.app.log_entries)
+            newer = self.app._new_job_id()
+            self.app._begin_job(newer, "newer job")
+            before = len(self.app.log_entries)
+            on_event(
+                ProgressEvent(
+                    stage=STAGE_EXECUTE,
+                    kind=KIND_WARNING,
+                    message="stale warning",
+                )
+            )
+            on_output("stderr", "stale output")
+            self.stale_added = len(self.app.log_entries) - before
+            return self.report
+
+    async def scenario() -> None:
+        actions = CapturingBuildActions()
+        app = tui.MeruTui(tmp_path, actions=actions)
+        actions.app = app
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _wait_until(pilot, lambda: app.detected_ready)
+            app._ensure_session()
+            job_id = app._new_job_id()
+            app._begin_job(job_id, "build: req")
+            raw_run_build = tui.MeruTui.__dict__["_run_build_job"].__wrapped__
+            raw_run_build(app, job_id, "req")
+            await pilot.pause()
+
+            assert "active warning" in actions.active_log
+            assert "active output" in actions.active_log
+            assert SECRET not in actions.active_log
+            assert "[REDACTED]" in actions.active_log
+            assert actions.stale_added == 0
+            assert "stale warning" not in "\n".join(app.log_entries)
+            # Completion of the replaced worker does not clear the newer job.
+            assert app.worker_active is True
+            assert app._worker_label == "newer job"
+
+            # Cancelled workers must also not forward events/output even when
+            # the job token still matches.
+            app._active_job_id = job_id
+            before = len(app.log_entries)
+            monkeypatch.setattr(
+                tui.MeruTui,
+                "_worker_is_cancelled",
+                staticmethod(lambda: True),
+            )
+            actions.captured["on_event"](
+                ProgressEvent(
+                    stage=STAGE_EXECUTE,
+                    kind=KIND_WARNING,
+                    message="cancelled warning",
+                )
+            )
+            actions.captured["on_output"]("stderr", "cancelled output")
+            assert len(app.log_entries) == before
+
+    asyncio.run(scenario())

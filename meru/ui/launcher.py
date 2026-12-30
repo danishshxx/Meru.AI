@@ -32,6 +32,7 @@ _SHORTCUTS = (
     "/doctor",
     "/scan",
     "/report",
+    "/diff",
     "/help",
     "/exit",
 )
@@ -89,7 +90,8 @@ def parse_command(line: str) -> Command:
     """Classify one launcher input line.
 
     Supported slash commands: ``/agent``, ``/mode``, ``/doctor``, ``/scan``,
-    ``/report``, ``/clear``, ``/help``, ``/exit`` (``/quit`` is an alias).
+    ``/report``, ``/diff``, ``/clear``, ``/help``, ``/exit`` (``/quit`` is an
+    alias).
     Anything not starting with ``/`` is free text for the active mode.
     """
     raw = (line or "").strip()
@@ -108,7 +110,7 @@ def parse_command(line: str) -> Command:
         return Command("help")
     if name in {"agent", "mode"}:
         return Command(name, argument, argument)
-    if name in {"doctor", "scan", "report", "clear"}:
+    if name in {"doctor", "scan", "report", "diff", "clear"}:
         return Command("action", name)
     return Command("unknown", name, argument)
 
@@ -252,6 +254,7 @@ def render_help(console: Console) -> None:
     console.kv("/doctor", "full environment diagnostics")
     console.kv("/scan", "regenerate .meru/REPO_MAP.md")
     console.kv("/report", "show the latest run report")
+    console.kv("/diff", "show the redacted diff from the latest run")
     console.kv("/clear", "redraw this screen")
     console.kv("/help", "show this help")
     console.kv("/exit", "leave the launcher (or Ctrl-D)")
@@ -271,6 +274,8 @@ def _namespace(session: Session, **overrides) -> SimpleNamespace:
         "timeout": None,
         "max_retries": None,
         "context_chars": None,
+        "run": None,
+        "stat": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -335,6 +340,8 @@ def run_action(session: Session, name: str, console: Console) -> int:
         return cli.cmd_scan(_namespace(session))
     if name == "report":
         return cli.cmd_report(_namespace(session))
+    if name == "diff":
+        return cli.cmd_diff(_namespace(session))
     return 0
 
 

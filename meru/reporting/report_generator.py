@@ -3,11 +3,59 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Optional
 
 from meru.core.models import Plan, RunReport
 from meru.core.redaction import SecretRedactor, redact_text
+
+_RUN_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
+def _safe_contained_file(path: Path, root: Path) -> Optional[Path]:
+    """Return a resolved regular file inside ``root``; reject symlinks/escapes."""
+    try:
+        if path.is_symlink():
+            return None
+        if not path.exists():
+            return None
+        resolved = path.resolve()
+        root_resolved = root.resolve()
+    except (OSError, ValueError):
+        return None
+    if resolved == root_resolved or not _inside(resolved, root_resolved):
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _run_dir_stamp(path: Path) -> int:
+    for candidate in (
+        path / "report.json",
+        path / "flight_recorder.json",
+        path,
+    ):
+        try:
+            if candidate.is_symlink():
+                continue
+            if candidate.exists():
+                return candidate.stat().st_mtime_ns
+        except OSError:
+            continue
+    return 0
 
 
 def _duration(seconds: float) -> str:
@@ -257,6 +305,15 @@ class ReportGenerator:
                 "- Not reported. The selected agent did not expose reliable usage/cost data."
             )
 
+        failovers = [
+            str(item)
+            for item in (report.environment or {}).get("failovers", [])
+            if str(item).strip()
+        ]
+        if failovers:
+            lines.extend(["", "## Failover history", ""])
+            lines.extend(f"- {item}" for item in failovers)
+
         lines.extend(["", "## Warnings", ""])
         lines.extend(f"- {warning}" for warning in report.warnings) if report.warnings else lines.append(
             "- None."
@@ -281,39 +338,95 @@ class ReportGenerator:
         return redact_text("\n".join(lines), redactor)
 
     # ------------------------------------------------------------------
-    def latest_run_dir(self) -> Optional[Path]:
-        runs = self.state_dir / "runs"
-        if not runs.is_dir():
+    def _state_root(self) -> Optional[Path]:
+        try:
+            return self.state_dir.resolve()
+        except (OSError, ValueError):
             return None
-        directories = [p for p in runs.iterdir() if p.is_dir()]
+
+    def _runs_dir(self) -> Optional[Path]:
+        state_root = self._state_root()
+        if state_root is None:
+            return None
+        runs = self.state_dir / "runs"
+        try:
+            if runs.is_symlink():
+                return None
+            resolved = runs.resolve()
+        except (OSError, ValueError):
+            return None
+        if resolved == state_root or not _inside(resolved, state_root):
+            return None
+        try:
+            if not resolved.is_dir():
+                return None
+        except OSError:
+            return None
+        return resolved
+
+    def latest_run_dir(self) -> Optional[Path]:
+        runs = self._runs_dir()
+        if runs is None:
+            return None
+        try:
+            children = list(runs.iterdir())
+        except OSError:
+            return None
+        directories: list[Path] = []
+        for path in children:
+            if not _RUN_ID_RE.fullmatch(path.name):
+                continue
+            try:
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                resolved = path.resolve()
+            except (OSError, ValueError):
+                continue
+            if not _inside(resolved, runs):
+                continue
+            directories.append(resolved)
         if not directories:
             return None
-        return max(directories, key=lambda p: p.stat().st_mtime_ns)
+        return max(directories, key=_run_dir_stamp)
 
     def latest_markdown(self) -> Optional[str]:
-        latest_file = self.state_dir / "last_report.md"
-        if latest_file.is_file():
-            return latest_file.read_text(encoding="utf-8")
+        state_root = self._state_root()
+        if state_root is not None:
+            latest_file = _safe_contained_file(
+                self.state_dir / "last_report.md", state_root
+            )
+            if latest_file is not None:
+                try:
+                    return latest_file.read_text(encoding="utf-8")
+                except (OSError, ValueError, UnicodeDecodeError):
+                    return None
         run_dir = self.latest_run_dir()
-        if run_dir:
-            report_file = run_dir / "report.md"
-            if report_file.is_file():
-                return report_file.read_text(encoding="utf-8")
+        if run_dir is not None:
+            report_file = _safe_contained_file(run_dir / "report.md", run_dir)
+            if report_file is not None:
+                try:
+                    return report_file.read_text(encoding="utf-8")
+                except (OSError, ValueError, UnicodeDecodeError):
+                    return None
         return None
 
     def latest_json(self) -> Optional[dict[str, Any]]:
-        latest_file = self.state_dir / "last_report.json"
-        if latest_file.is_file():
-            try:
-                return json.loads(latest_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                return None
+        state_root = self._state_root()
+        if state_root is not None:
+            latest_file = _safe_contained_file(
+                self.state_dir / "last_report.json", state_root
+            )
+            if latest_file is not None:
+                try:
+                    return json.loads(latest_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                    return None
         run_dir = self.latest_run_dir()
-        if run_dir:
-            report_file = run_dir / "report.json"
-            if report_file.is_file():
+        if run_dir is not None:
+            report_file = _safe_contained_file(run_dir / "report.json", run_dir)
+            if report_file is not None:
                 try:
                     return json.loads(report_file.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
                     return None
         return None

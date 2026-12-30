@@ -82,3 +82,14 @@ def test_environment_boolean_override_is_fail_closed(tmp_path: Path, monkeypatch
     monkeypatch.setenv("MERU_ALLOW_AGENT_SHELL", "maybe")
     with pytest.raises(ConfigError):
         MeruConfig.load(tmp_path)
+
+
+def test_non_utf8_config_json_raises_clean_config_error(tmp_path: Path):
+    state = tmp_path / ".meru"
+    state.mkdir(parents=True)
+    (state / "config.json").write_bytes(b"\xff\xfe\x80\x81")
+    with pytest.raises(ConfigError) as excinfo:
+        MeruConfig.load(tmp_path)
+    text = str(excinfo.value)
+    assert "Cannot read" in text
+    assert "traceback" not in text.lower()

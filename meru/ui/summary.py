@@ -66,4 +66,11 @@ def summary_rows(report: RunReport) -> list[tuple[str, str, str]]:
         rows.append(("WORKTREE", f"{worktree.get('path')} ({worktree.get('branch')})", ""))
     else:
         rows.append(("WORKTREE", "in-place execution", ""))
+    failovers = [
+        str(item)
+        for item in (report.environment or {}).get("failovers", [])
+        if str(item).strip()
+    ]
+    if failovers:
+        rows.append(("FAILOVER", "; ".join(failovers), "yellow"))
     return rows

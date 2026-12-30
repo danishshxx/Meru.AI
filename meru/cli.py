@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import platform
-import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -30,19 +29,22 @@ from meru.core.events import (
 from meru.core.exceptions import MeruError
 from meru.core.logger import configure_logging
 from meru.core.models import ApprovalRequest, Plan
-from meru.core.redaction import SecretRedactor
+from meru.core.redaction import SecretRedactor, redact_text
 from meru.orchestration.executor import SubprocessRunner
 from meru.orchestration.orchestrator import Orchestrator
 from meru.orchestration.planner import generate_plan, load_plan, render_plan_markdown, save_plan
 from meru.orchestration.verifier import detect_verification_commands
+from meru.reporting.diff_view import (
+    RunPathError,
+    collect_run_diff,
+    validate_run_directory,
+)
 from meru.reporting.report_generator import ReportGenerator, _redact_value
 from meru.ui import Console, LiveStatus, activity_from_output, summary_rows
 from meru.workspace.context_builder import build_context
 from meru.workspace.git_utils import git_snapshot
 from meru.workspace.protection import Workspace
 from meru.workspace.scanner import scan_repository, write_repo_map, write_scan_metadata
-
-_RUN_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 
 _STAGE_TITLES = {
     STAGE_PREPARE: "PREPARE",
@@ -484,27 +486,34 @@ def cmd_report(args: argparse.Namespace) -> int:
     state = config.state_path(root)
     generator = ReportGenerator(state)
     if args.run:
-        if not isinstance(args.run, str) or not _RUN_ID_RE.fullmatch(args.run):
-            console.error(
-                "Error: invalid run ID format (expected YYYYMMDD-HHMMSS-xxxxxx)."
-            )
-            return 1
-        runs_root = (state / "runs").resolve()
         try:
-            run_dir = (runs_root / args.run).resolve()
-            run_dir.relative_to(runs_root)
-        except (OSError, ValueError):
-            console.error("Error: run path escapes the state runs directory.")
+            run_dir = validate_run_directory(root, config, args.run)
+        except RunPathError as exc:
+            console.error("Error: " + redact_text(str(exc), SecretRedactor()))
             return 1
         markdown_path = run_dir / "report.md"
         json_path = run_dir / "report.json"
+        try:
+            for candidate in (markdown_path, json_path):
+                if candidate.is_symlink():
+                    console.error("Error: report path escapes the run directory.")
+                    return 1
+                if candidate.exists():
+                    candidate.resolve().relative_to(run_dir)
+        except (OSError, ValueError):
+            console.error("Error: report path escapes the run directory.")
+            return 1
         if not markdown_path.is_file() and not json_path.is_file():
             console.error(f"Error: report '{args.run}' not found in {run_dir}")
             return 1
-        if args.json:
-            print(json_path.read_text(encoding="utf-8") if json_path.is_file() else "{}")
-        else:
-            console.write(markdown_path.read_text(encoding="utf-8"))
+        try:
+            if args.json:
+                print(json_path.read_text(encoding="utf-8") if json_path.is_file() else "{}")
+            else:
+                console.write(markdown_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            console.error("Error: " + redact_text(str(exc), SecretRedactor()))
+            return 1
         return 0
     if args.json:
         payload = generator.latest_json()
@@ -518,6 +527,49 @@ def cmd_report(args: argparse.Namespace) -> int:
         console.error("No report found. Run meru build first.")
         return 1
     console.write(markdown)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# diff
+# ---------------------------------------------------------------------------
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    root = _root(args)
+    console = _console(args)
+    run_id = getattr(args, "run", None)
+    config = MeruConfig.load(root)
+    if run_id is not None:
+        try:
+            validate_run_directory(root, config, run_id)
+        except RunPathError as exc:
+            console.error("Error: " + redact_text(str(exc), SecretRedactor()))
+            return 1
+
+    payload = collect_run_diff(root, run_id=run_id, stat=bool(getattr(args, "stat", False)))
+    if getattr(args, "json", False):
+        _print_json(payload)
+        return 0 if payload.get("ok") else 1
+
+    if not payload.get("ok"):
+        message = str(payload.get("message") or payload.get("error") or "diff unavailable")
+        console.error("Error: " + redact_text(message, SecretRedactor()))
+        return 1
+
+    console.section("DIFF")
+    console.kv("Run", str(payload.get("run_id") or ""))
+    mode = "worktree" if payload.get("is_worktree") else "in-place"
+    console.kv("Workspace", f"{payload.get('workspace_root')} ({mode})")
+    if getattr(args, "stat", False):
+        console.write(str(payload.get("stat") or "No uncommitted changes."))
+    else:
+        status = str(payload.get("status") or "")
+        if status:
+            console.write("Status:")
+            console.write(status)
+            console.write()
+        console.write(str(payload.get("diff") or "No uncommitted changes."))
     return 0
 
 
@@ -591,6 +643,19 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--run", help="Show a specific run ID")
     report.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     report.set_defaults(func=cmd_report)
+
+    diff = sub.add_parser(
+        "diff",
+        help="Show the redacted uncommitted diff for the latest or selected run",
+    )
+    diff.add_argument("--run", help="Show the diff for a specific run ID")
+    diff.add_argument(
+        "--stat",
+        action="store_true",
+        help="Show the diff stat summary instead of the full patch",
+    )
+    diff.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    diff.set_defaults(func=cmd_diff)
     return parser
 
 
@@ -598,7 +663,7 @@ def _import_tui():
     """Lazily import the optional Textual UI.
 
     Keeping this inside a function guarantees that none of the core
-    subcommands (doctor, init, scan, plan, build, report) ever import
+    subcommands (doctor, init, scan, plan, build, report, diff) ever import
     ``textual``.  Raises ``ImportError`` when the optional extra is absent.
     """
     import importlib

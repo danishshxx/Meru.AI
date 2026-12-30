@@ -27,6 +27,7 @@ _INT_FIELDS = {
     "max_retries",
     "max_tasks",
     "max_run_seconds",
+    "provider_cooldown_seconds",
 }
 _STR_FIELDS = {"state_dir", "default_agent"}
 _BOOL_FIELDS = {"use_worktree", "allow_agent_shell", "allow_package_json_test_script"}
@@ -79,6 +80,7 @@ class MeruConfig:
     max_retries: int = 2
     max_tasks: int = 5
     max_run_seconds: int = 3600
+    provider_cooldown_seconds: int = 900
     default_agent: str = "auto"
     use_worktree: bool = True
     allow_agent_shell: bool = False
@@ -106,7 +108,7 @@ class MeruConfig:
         if config_file.is_file():
             try:
                 loaded = json.loads(config_file.read_text(encoding="utf-8-sig"))
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raise ConfigError(f"Cannot read {config_file}: {exc}") from exc
             if not isinstance(loaded, dict):
                 raise ConfigError(f"{config_file} must contain a JSON object")
@@ -131,6 +133,8 @@ class MeruConfig:
             data["max_context_chars"] = _env_int(env, "MERU_MAX_CONTEXT_CHARS", 1_000)
         if "MERU_MAX_FILES" in env:
             data["max_files"] = _env_int(env, "MERU_MAX_FILES", 1)
+        if "MERU_PROVIDER_COOLDOWN" in env:
+            data["provider_cooldown_seconds"] = _env_int(env, "MERU_PROVIDER_COOLDOWN", 0)
         if "MERU_USE_WORKTREE" in env:
             data["use_worktree"] = _as_bool(env["MERU_USE_WORKTREE"], "MERU_USE_WORKTREE")
         if "MERU_ALLOW_AGENT_SHELL" in env:
@@ -161,6 +165,9 @@ class MeruConfig:
         config.max_tasks = min(_as_int(config.max_tasks, 5, 1), 20)
         config.max_context_chars = max(1_000, _as_int(config.max_context_chars, 12_000, 1_000))
         config.max_output_chars = max(1_000, _as_int(config.max_output_chars, 100_000, 1_000))
+        config.provider_cooldown_seconds = max(
+            0, _as_int(config.provider_cooldown_seconds, 900, 0)
+        )
         return config
 
     def state_path(self, root: Path) -> Path:
