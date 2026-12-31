@@ -19,6 +19,7 @@ from meru import cli
 from meru.cli import main
 from meru.config import MeruConfig
 from meru.core.models import AgentCapabilities, AgentInfo, GitSnapshot, RunReport
+from meru.core.redaction import SecretRedactor
 from meru.workspace.git_utils import remove_worktree
 
 from .conftest import FakeAdapter, FakeRegistry, make_git_repo
@@ -677,7 +678,7 @@ def test_hero_sidebar_footer_and_command_palette(tmp_path: Path):
         async with app.run_test(size=(120, 40)) as pilot:
             await _wait_until(pilot, lambda: app.detected_ready)
             assert "\u2588" in str(app.query_one("#hero-logo").render())
-            assert "v0.1.0" in str(app.query_one("#hero-subtitle").render())
+            assert "v0.2.0" in str(app.query_one("#hero-subtitle").render())
             hero_status = str(app.query_one("#hero-status").render())
             assert "opencode READY" in hero_status
             assert "copilot MISSING" in hero_status
@@ -1142,6 +1143,39 @@ def test_build_worker_callbacks_ignored_when_stale_or_cancelled(
 # ---------------------------------------------------------------------------
 # 10. One-shot v0.2: /status, confirmed /apply + /clean, /agent on|off
 # ---------------------------------------------------------------------------
+
+
+def test_tui_status_text_displays_version_and_handles_legacy_payloads(
+    tmp_path: Path, monkeypatch
+):
+    tui = _tui()
+    payload = {
+        "meru_version": "0.2.0",
+        "agents": [
+            {
+                "name": "opencode",
+                "status": "READY",
+                "version": "1.2.3",
+                "auth_label": "configured",
+            }
+        ],
+        "policy": {"loaded": False, "path": str(tmp_path / ".meru" / "policy.toml")},
+        "runs": [],
+    }
+    monkeypatch.setattr(
+        "meru.cli.build_status_payload", lambda root: dict(payload)
+    )
+    text = tui.TuiActions(tmp_path).status_text()
+    assert "Meru version: 0.2.0" in text
+    assert "opencode" in text and "READY" in text
+
+    legacy = cli._render_status_text({}, SecretRedactor())
+    assert "MERU STATUS" in legacy
+    assert "Meru version:" not in legacy
+    incomplete = cli._render_status_text(
+        {"agents": [], "meru_version": ""}, SecretRedactor()
+    )
+    assert "Meru version:" not in incomplete
 
 
 def test_status_slash_runs_in_background_and_redacts(tmp_path: Path):

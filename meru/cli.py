@@ -44,7 +44,7 @@ from meru.reporting.diff_view import (
     resolve_state_runs_dir,
     validate_run_directory,
 )
-from meru.reporting.report_generator import ReportGenerator, _redact_value
+from meru.reporting.report_generator import ReportGenerator
 from meru.ui import Console, LiveStatus, activity_from_output, summary_rows
 from meru.workspace.context_builder import build_context
 from meru.workspace.git_utils import git_snapshot, worktree_base
@@ -96,6 +96,7 @@ def _load_config(root: Path, args: argparse.Namespace) -> MeruConfig:
 def cmd_doctor(args: argparse.Namespace) -> int:
     root = _root(args)
     console = _console(args)
+    redactor = SecretRedactor()
     config = MeruConfig.load(root)
     registry = AgentRegistry(SubprocessRunner(max_output_chars=config.max_output_chars))
     agents = registry.detect_all()
@@ -149,49 +150,69 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "usable_agents": [agent.name for agent in agents if agent.usable],
     }
     if args.json:
-        _print_json(payload)
+        _print_json(redact_value(payload, redactor))
         return 0
+
+    def r(value: Any) -> str:
+        return redact_text(str(value), redactor)
 
     console.section("MERU DOCTOR")
     console.kv("Meru version", __version__)
-    console.kv("Python", f"{payload['python']['version']} ({payload['python']['executable']})")
-    console.kv("OS", payload["os"]["platform"])
-    console.kv("Workspace", str(root))
-    console.kv("State dir", f"{payload['state_dir']} (config {'found' if payload['config_exists'] else 'not found'})")
+    console.kv("Python", r(f"{payload['python']['version']} ({payload['python']['executable']})"))
+    console.kv("OS", r(payload["os"]["platform"]))
+    console.kv("Workspace", r(root))
+    console.kv(
+        "State dir",
+        r(f"{payload['state_dir']} (config {'found' if payload['config_exists'] else 'not found'})"),
+    )
     console.kv(
         "Git",
-        ("repo" if git.is_repo else "not a repo")
-        + (f", branch={git.branch}, dirty={'yes' if git.dirty else 'no'}" if git.is_repo else ""),
+        r(
+            ("repo" if git.is_repo else "not a repo")
+            + (
+                f", branch={git.branch}, dirty={'yes' if git.dirty else 'no'}"
+                if git.is_repo
+                else ""
+            )
+        ),
     )
-    console.kv("Languages", ", ".join(f"{k} ({v})" for k, v in languages.items()) or "not detected")
-    console.kv("Manifests", ", ".join(manifests) or "none")
-    console.kv("Tests", ", ".join(tests[:8]) + (" ..." if len(tests) > 8 else "") if tests else "none")
+    console.kv(
+        "Languages",
+        r(", ".join(f"{k} ({v})" for k, v in languages.items()) or "not detected"),
+    )
+    console.kv("Manifests", r(", ".join(manifests) or "none"))
+    console.kv(
+        "Tests",
+        r(", ".join(tests[:8]) + (" ..." if len(tests) > 8 else "") if tests else "none"),
+    )
 
     console.section("CODING AGENTS")
     for agent in agents:
         if not agent.installed:
             if agent.adapter_available:
-                console.step(f"{agent.name}: not installed")
+                console.step(r(f"{agent.name}: not installed"))
             continue
         status = "usable" if agent.usable else "not usable"
         adapter = "verified adapter" if agent.adapter_available else "no verified adapter"
         console.step(
-            f"{agent.name}: installed ({agent.version or 'version unknown'}), "
-            f"auth={agent.auth_label()}, {adapter}, {status}"
+            r(
+                f"{agent.name}: installed ({agent.version or 'version unknown'}), "
+                f"auth={agent.auth_label()}, {adapter}, {status}"
+            )
         )
         if agent.notes:
-            console.status(f"    {agent.notes}")
+            console.status(r(f"    {agent.notes}"))
     if not any(agent.installed for agent in agents):
         console.step("No coding-agent CLI detected.")
 
     console.section("VERIFICATION")
     if verification:
         for item in verification:
-            console.step(f"{item['description']}: {' '.join(item['command'])}")
+            console.step(r(f"{item['description']}: {' '.join(item['command'])}"))
     else:
         console.status("None detected (configure verification_commands in .meru/config.json)")
     if scan_error:
-        console.warning(f"Scan warning: {scan_error}")
+        console.warning(f"Scan warning: {r(scan_error)}")
     return 0
 
 
@@ -282,6 +303,7 @@ def _prepare_plan(root: Path, request: str, args: argparse.Namespace):
 def cmd_plan(args: argparse.Namespace) -> int:
     root = _root(args)
     console = _console(args)
+    redactor = SecretRedactor()
     config, plan = _prepare_plan(root, args.request, args)
     state = config.state_path(root)
     md_path, json_path = save_plan(plan, state)
@@ -293,12 +315,17 @@ def cmd_plan(args: argparse.Namespace) -> int:
         output.write_text(render_plan_markdown(plan), encoding="utf-8")
         md_path = output.resolve()
     if args.json:
-        _print_json({"plan": plan.to_dict(), "markdown": str(md_path), "json": str(json_path)})
+        _print_json(
+            redact_value(
+                {"plan": plan.to_dict(), "markdown": str(md_path), "json": str(json_path)},
+                redactor,
+            )
+        )
         return 0
     console.section("PLAN")
-    console.write(render_plan_markdown(plan))
-    console.kv("Plan written to", str(md_path))
-    console.kv("Structured plan", str(json_path))
+    console.write(redact_text(render_plan_markdown(plan), redactor))
+    console.kv("Plan written to", redact_text(str(md_path), redactor))
+    console.kv("Structured plan", redact_text(str(json_path), redactor))
     console.status('Review the plan before running: meru build "..." (or --plan-file)')
     return 0
 
@@ -390,12 +417,13 @@ def _print_report_notes(report, console: Console) -> None:
     if report.manual_work:
         console.section("NEXT STEPS")
         for item in report.manual_work:
-            console.step(item)
+            console.step(redact_text(str(item), redactor))
 
 
 def cmd_build(args: argparse.Namespace) -> int:
     root = _root(args)
     console = _console(args)
+    redactor = SecretRedactor()
     request = (args.request or "").strip()
     if not request and args.plan_file:
         plan = load_plan(args.plan_file)
@@ -460,17 +488,21 @@ def cmd_build(args: argparse.Namespace) -> int:
             manual_plan=args.manual_plan,
         )
     except MeruError as exc:
-        console.error("Error: " + redact_text(str(exc), SecretRedactor()))
+        console.error("Error: " + redact_text(str(exc), redactor))
         return 1
     finally:
         live.stop()
 
     if json_mode:
-        _print_json(_redact_value(report.to_dict(), SecretRedactor()))
+        _print_json(redact_value(report.to_dict(), redactor))
     else:
         console.section("SUMMARY")
         for label, value, color in summary_rows(report):
-            console.kv(label, value, color=color)
+            console.kv(
+                redact_text(str(label), redactor),
+                redact_text(str(value), redactor),
+                color=color,
+            )
         _print_report_notes(report, console)
     return {
         "success": 0,
@@ -669,6 +701,9 @@ def cmd_clean(args: argparse.Namespace) -> int:
 def _render_status_text(payload: dict[str, Any], redactor: SecretRedactor) -> str:
     agents = payload.get("agents") or []
     lines = ["MERU STATUS"]
+    version = payload.get("meru_version")
+    if version:
+        lines.append(f"Meru version: {version}")
     for item in agents:
         details = []
         if item.get("version"):
@@ -859,6 +894,7 @@ def build_status_payload(root: Path) -> dict[str, Any]:
         item.pop("updated_at", None)
     return {
         "ok": True,
+        "meru_version": __version__,
         "root": str(root),
         "mode": "auto",
         "agents": agents,
@@ -889,6 +925,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         _print_json(payload)
         return 0
     console.section("MERU STATUS")
+    console.kv("Meru version", str(payload.get("meru_version") or __version__))
     for item in payload.get("agents") or []:
         line = f"{item.get('name', ''):<10} {item.get('status', 'MISSING')}"
         if item.get("version"):
@@ -931,7 +968,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="meru",
-        description="Meru.ai local coding-agent orchestrator (POC)",
+        description=f"Meru.ai local coding-agent orchestrator v{__version__} (POC)",
     )
     parser.add_argument("--version", action="version", version=f"meru {__version__}")
     parser.add_argument("--root", default=".", help="Repository/workspace root (default: .)")
@@ -997,6 +1034,7 @@ def build_parser() -> argparse.ArgumentParser:
     diff = sub.add_parser(
         "diff",
         help="Show the redacted uncommitted diff for the latest or selected run",
+        description=f"Meru v{__version__}: show the redacted diff for a run",
     )
     diff.add_argument("--run", help="Show the diff for a specific run ID")
     diff.add_argument(
@@ -1010,6 +1048,7 @@ def build_parser() -> argparse.ArgumentParser:
     apply_cmd = sub.add_parser(
         "apply",
         help="Merge a run's worktree branch into the main checkout",
+        description=f"Meru v{__version__}: merge a run worktree into the main checkout",
     )
     apply_cmd.add_argument("--run", help="Apply a specific run ID (default: latest)")
     apply_cmd.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
@@ -1021,7 +1060,11 @@ def build_parser() -> argparse.ArgumentParser:
     apply_cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     apply_cmd.set_defaults(func=cmd_apply)
 
-    clean_cmd = sub.add_parser("clean", help="Remove Meru worktrees safely")
+    clean_cmd = sub.add_parser(
+        "clean",
+        help="Remove Meru worktrees safely",
+        description=f"Meru v{__version__}: remove Meru worktrees safely",
+    )
     clean_cmd.add_argument("--run", help="Clean the worktree for a specific run ID")
     clean_cmd.add_argument("--all", action="store_true", help="Remove all Meru worktrees")
     clean_cmd.add_argument("--dry-run", action="store_true", help="List targets without deleting")

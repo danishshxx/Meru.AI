@@ -5,4 +5,4 @@ It coordinates locally installed coding-agent CLIs; it does not implement a
 coding agent or call a cloud API itself.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -424,6 +424,7 @@ def test_status_json_and_text_show_pool_states_and_redact(
     assert "[REDACTED]" in raw
     payload = json.loads(raw)
     assert payload["ok"] is True
+    assert payload["meru_version"] == "0.2.0"
     assert payload["disabled_agents"] == ["copilot"]
     by_name = {item["name"]: item for item in payload["agents"]}
     assert set(by_name) == {"opencode", "copilot", "cmdc"}
@@ -449,6 +450,8 @@ def test_status_json_and_text_show_pool_states_and_redact(
     assert "DISABLED" in text
     assert "COOLDOWN [" in text
     assert SECRET not in text
+    assert text.count("Meru version:") == 1
+    assert "0.2.0" in text
 
 
 def test_redact_value_redacts_dict_keys_and_values():

@@ -1,5 +1,10 @@
 # Cross-Platform Validation
 
+> **Historical v0.1.0 validation evidence.** This document records validation
+> performed during the v0.1.0 development cycle (including dated local runs from
+> 2026-12-03 to 2026-12-10). It is not v0.2.0 validation evidence; the recorded
+> historical results below are left unchanged.
+
 This document records what was **actually executed** and what is still pending.
 It is deliberately conservative: an item is not marked validated because the code
 looks portable.

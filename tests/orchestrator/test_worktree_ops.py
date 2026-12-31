@@ -230,6 +230,17 @@ def test_validate_branch_name_rejects_unsafe_names(branch: str):
         validate_branch_name(branch)
 
 
+@pytest.mark.parametrize(
+    "branch",
+    ["meru/x\n", " meru/x", "meru/x ", "\tmeru/x", "meru/x\r", "meru/x\x00"],
+)
+def test_validate_branch_name_rejects_whitespace_or_control_before_normalizing(
+    branch: str,
+):
+    with pytest.raises(WorktreeLifecycleError):
+        validate_branch_name(branch)
+
+
 def test_validate_branch_name_accepts_normal_meru_branch():
     assert validate_branch_name("meru/20260101-abc") == "meru/20260101-abc"
 
@@ -531,9 +542,7 @@ def _fake_empty_status_registry(monkeypatch) -> None:
     monkeypatch.setattr("meru.adapters.registry.AgentRegistry", _Registry)
 
 
-def test_status_payload_rejects_symlinked_runs_report_and_run_dirs(
-    tmp_path: Path, monkeypatch
-):
+def test_status_payload_lists_valid_run(tmp_path: Path, monkeypatch):
     from meru.cli import build_status_payload
 
     tmp_base = tmp_path / "tmp"
@@ -549,6 +558,21 @@ def test_status_payload_rejects_symlinked_runs_report_and_run_dirs(
     payload = build_status_payload(repo)
     assert [item["run_id"] for item in payload["runs"]] == [RUN_ID]
 
+
+def test_status_payload_rejects_symlinked_runs_report_and_run_dirs(
+    tmp_path: Path, monkeypatch
+):
+    from meru.cli import build_status_payload
+
+    tmp_base = tmp_path / "tmp"
+    tmp_base.mkdir()
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_base))
+    _fake_empty_status_registry(monkeypatch)
+
+    repo = make_git_repo(tmp_path / "repo")
+    runs_root = repo / ".meru" / "runs"
+    runs_root.mkdir(parents=True)
+    _make_run_report(repo, RUN_ID, worktree_path=None, branch=None, created=False)
     outside_report = tmp_path / "outside-report.json"
     outside_report.write_text(
         json.dumps({"run_id": RUN_ID, "status": "success"}), encoding="utf-8"
@@ -559,35 +583,35 @@ def test_status_payload_rejects_symlinked_runs_report_and_run_dirs(
         report_path.symlink_to(outside_report)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks are not available on this platform")
-    payload = build_status_payload(repo)
-    assert payload["runs"] == []
+    assert build_status_payload(repo)["runs"] == []
 
+    repo2 = make_git_repo(tmp_path / "repo2")
+    runs_root2 = repo2 / ".meru" / "runs"
+    runs_root2.mkdir(parents=True)
     outside_run = tmp_path / "outside-run"
     outside_run.mkdir()
     (outside_run / "report.json").write_text(
         json.dumps({"run_id": RUN_ID_2, "status": "success"}), encoding="utf-8"
     )
     try:
-        (runs_root / RUN_ID_2).symlink_to(outside_run, target_is_directory=True)
+        (runs_root2 / RUN_ID_2).symlink_to(outside_run, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks are not available on this platform")
-    payload = build_status_payload(repo)
-    assert payload["runs"] == []
+    assert build_status_payload(repo2)["runs"] == []
 
-    repo2 = make_git_repo(tmp_path / "repo2")
-    state2 = repo2 / ".meru"
-    state2.mkdir()
+    repo3 = make_git_repo(tmp_path / "repo3")
+    state3 = repo3 / ".meru"
+    state3.mkdir()
     outside_runs = tmp_path / "outside-runs"
     outside_runs.mkdir()
     try:
-        (state2 / "runs").symlink_to(outside_runs, target_is_directory=True)
+        (state3 / "runs").symlink_to(outside_runs, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks are not available on this platform")
-    payload = build_status_payload(repo2)
-    assert payload["runs"] == []
+    assert build_status_payload(repo3)["runs"] == []
 
 
-def test_status_payload_validates_worktree_path_containment_and_symlinks(
+def test_status_payload_validates_worktree_path_containment(
     tmp_path: Path, monkeypatch
 ):
     from meru.cli import build_status_payload
@@ -604,20 +628,40 @@ def test_status_payload_validates_worktree_path_containment_and_symlinks(
     good.mkdir()
     outside = tmp_path / "outside-wt"
     outside.mkdir()
+
+    _make_run_report(repo, "20260101-120000-aaaaaa", worktree_path=good, branch="meru/good")
+    _make_run_report(repo, "20260102-120000-bbbbbb", worktree_path=outside, branch="meru/outside")
+
+    payload = build_status_payload(repo)
+    by_id = {item["run_id"]: item for item in payload["runs"]}
+    assert by_id["20260101-120000-aaaaaa"]["worktree_exists"] is True
+    assert by_id["20260102-120000-bbbbbb"]["worktree_exists"] is False
+
+
+def test_status_payload_rejects_symlinked_worktree_path(
+    tmp_path: Path, monkeypatch
+):
+    from meru.cli import build_status_payload
+
+    tmp_base = tmp_path / "tmp"
+    tmp_base.mkdir()
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_base))
+    _fake_empty_status_registry(monkeypatch)
+
+    repo = make_git_repo(tmp_path / "repo")
+    base = worktree_base(repo)
+    base.mkdir(parents=True)
+    outside = tmp_path / "outside-wt"
+    outside.mkdir()
     link = base / "link-wt"
     try:
         link.symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("symlinks are not available on this platform")
 
-    _make_run_report(repo, "20260101-120000-aaaaaa", worktree_path=good, branch="meru/good")
-    _make_run_report(repo, "20260102-120000-bbbbbb", worktree_path=outside, branch="meru/outside")
     _make_run_report(repo, "20260103-120000-cccccc", worktree_path=link, branch="meru/link")
-
     payload = build_status_payload(repo)
     by_id = {item["run_id"]: item for item in payload["runs"]}
-    assert by_id["20260101-120000-aaaaaa"]["worktree_exists"] is True
-    assert by_id["20260102-120000-bbbbbb"]["worktree_exists"] is False
     assert by_id["20260103-120000-cccccc"]["worktree_exists"] is False
 
 

@@ -3,13 +3,13 @@
 
   # Meru.ai
 
-  ### AI Assistant On-Demand untuk Mahasiswa
+  ### Local Guarded Coding-Agent Orchestrator
 
-  **Powerful AI when you need it. Pay only for what you use.**
+  **Meru v0.2.0 — koordinasikan CLI coding agent lokal dengan worktree, approval, verifikasi, dan Architecture Firewall.**
 
   <p>
-    <img src="https://img.shields.io/badge/Status-External%20POC%20Testing-orange?style=for-the-badge" alt="External POC Testing" />
-    <img src="https://img.shields.io/badge/Version-v0.1.0-blue?style=for-the-badge" alt="Version" />
+    <img src="https://img.shields.io/badge/Status-v0.2.0%20Release%20Candidate-orange?style=for-the-badge" alt="Release Candidate" />
+    <img src="https://img.shields.io/badge/Version-v0.2.0-blue?style=for-the-badge" alt="Version" />
     <img src="https://img.shields.io/badge/Python-3.10%2B-yellow?style=for-the-badge&logo=python&logoColor=white" alt="Python" />
     <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS-lightgrey?style=for-the-badge" alt="Platforms" />
   </p>
@@ -23,139 +23,339 @@
 
 ## 📦 Repository status (read this first)
 
-This repository contains **two systems that coexist**:
+This repository contains **two independent systems**:
 
 | Area | Path | Status |
 |---|---|---|
-| Original Meru.ai application (Discord bot, billing, SQLite, AI router) | `app/` | Preserved, existing tests pass; not the current external-testing focus |
-| Local coding-agent orchestrator CLI | `meru/` | POC under external testing |
+| Local guarded coding-agent orchestrator (`meru`) | `meru/` | **v0.2.0** — current focus |
+| Original Meru.ai application (Discord bot, billing, SQLite, AI router) | `app/` | Preserved and frozen; existing tests pass |
 | Tests | `tests/` (orchestrator tests in `tests/orchestrator/`) | Passing on Windows locally and on Windows/macOS CI |
 | Historical code | `legacy/` | Reference only; not part of the supported runtime |
 
+- **No OS sandbox or network isolation.** Meru constrains agent tool
+  permissions but does not sandbox the process. Read
+  [`docs/SECURITY.md`](docs/SECURITY.md).
 - **Windows:** installation, CLI, diagnostics, tests, and a real OpenCode
-  end-to-end run were validated locally.
-- **macOS:** installation, CLI entry points, diagnostics, and the full test
-  suite were validated by the Windows/macOS GitHub Actions matrix. A real
-  provider end-to-end run has been validated on Windows only; run it on macOS as
-  part of alpha testing.
-- **No OS sandbox:** the orchestrator constrains agent tool permissions but does
-  not sandbox the process. Read [`docs/SECURITY.md`](docs/SECURITY.md).
+  end-to-end run were validated locally during v0.1.0; see the historical
+  validation log in
+  [`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md).
+- **macOS:** installation, CLI entry points, diagnostics, and the test suite
+  were validated through the Windows/macOS GitHub Actions matrix during
+  v0.1.0. Real provider end-to-end runs on macOS remain a manual tester step.
+- Core CLI and orchestration modules in `meru/` are **Python standard
+  library-only** and Python 3.10+ compatible. The optional Textual TUI
+  requires the `[tui]` extra (`textual`); the core CLI never imports
+  `textual`.
 
-New testers should start with
-[`docs/FRIEND_TESTING.md`](docs/FRIEND_TESTING.md). Installation details are
-in [`docs/SETUP.md`](docs/SETUP.md).
+New testers can also read
+[`docs/FRIEND_TESTING.md`](docs/FRIEND_TESTING.md) and
+[`docs/SETUP.md`](docs/SETUP.md).
 
 ---
 
-## ⚡ Quick Start (local orchestrator)
+## ⚡ Meru v0.2.0 — quick start
 
-This is the shortest path for a new developer. Meru does not bundle an AI model;
-it coordinates a coding-agent CLI that you install and authenticate yourself.
+Meru is a **local guarded coding-agent orchestrator**. It does not bundle an AI
+model or credentials; it coordinates a coding-agent CLI that you install and
+authenticate yourself on your own account.
 
-### 1. Prerequisites
+### Supported local agents
 
-- Python 3.10 or newer, and Git.
-- One supported coding-agent CLI on your `PATH`:
-  - [OpenCode](https://opencode.ai/docs/) (`opencode`), or
-  - GitHub Copilot CLI (`copilot`).
-- Authenticate that CLI using **its own official instructions** before running
-  `meru build`. Never send API keys or tokens to the project owner.
+| Agent CLI | Executable | Notes |
+|---|---|---|
+| [OpenCode](https://opencode.ai/docs/) | `opencode` | Verified headless mode |
+| GitHub Copilot CLI | `copilot` | Verified non-interactive mode with stdin prompt |
+| Command Code | `cmdc` | Verified headless `--print` mode (v1.100.3) |
 
-### 2. Install
+Authenticate each CLI using **its own official instructions**. Never send API
+keys or tokens to the project owner. Meru never reads `.env` files and strips
+credential-looking environment variables before spawning agents.
 
-Windows PowerShell:
+### Install
 
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
+Prerequisites: **Python 3.10+**, **Git**, and at least one supported agent CLI
+on your `PATH`.
+
+Install the core CLI (standard-library-only; no Textual required):
+
+```bash
+python -m pip install .
+```
+
+Install with the optional interactive Textual TUI:
+
+```bash
+python -m pip install ".[tui]"
+```
+
+Without the `[tui]` extra, `meru` still works as a CLI and, in an interactive
+terminal, uses the built-in stdlib launcher. The Textual-only slash popup and
+`Ctrl+P` command palette require `python -m pip install ".[tui]"`.
+
+For development and tests:
+
+```bash
 python -m pip install -e ".[dev]"
 ```
 
-macOS Terminal:
+If the `meru` console script is not on `PATH`, use `python -m meru`.
+
+### Quickstart 3 menit di proyek baru
+
+> Perintah Git di bawah adalah contoh dokumentasi saja. Jangan menjalankannya
+> di repository ini; buat direktori proyek baru terlebih dahulu.
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
+mkdir my-project
+cd my-project
+git init
+printf '# Demo\n' > README.md   # file nyata sebelum git add
+git add README.md
+git commit -m "initial commit"
+
+meru init       # buat .meru/config.json + repo map
+meru doctor     # cek Python, Git, agent, dan verification command
+meru            # buka interactive session (TTY)
 ```
 
-The editable install creates the `meru` console script. If an already-open
-terminal still reports `meru: command not found`, open a new terminal or use
-`python -m meru`.
+Dengan `[tui]` terpasang, `meru` membuka **Textual TUI**:
 
-### 3. Check your environment
+- Ketik `/` untuk membuka **slash command popup**.
+- `/agent` membuka picker agent; `/agent on|off <name>` mengaktifkan atau
+  menonaktifkan agent di `.meru/config.json`.
+- `/mode` membuka picker mode (`plan` atau `build`).
+- `Ctrl+P` membuka command palette; `Ctrl+Q` keluar.
+
+Tanpa `[tui]`, atau dengan `meru --no-tui`, `meru` memakai **stdlib launcher**:
+slash command tetap bisa diketik langsung (`/agent`, `/mode`, `/doctor`,
+`/scan`, `/report`, `/diff`, `/status`, `/apply`, `/clean`, `/clear`, `/help`,
+`/exit`), tetapi slash popup dan `Ctrl+P` command palette tidak tersedia. Saat
+stdin/stdout bukan TTY atau `--json` dipakai, `meru` mencetak bantuan dan tidak
+masuk mode interaktif.
+
+`doctor`, `init`, `scan`, `plan`, `report`, `diff`, `status`, dan `clean
+--dry-run` bekerja tanpa memanggil provider AI. `build` membutuhkan minimal satu
+agent yang terpasang dan terautentikasi.
+
+### Alur kerja lengkap
 
 ```bash
-meru doctor
+meru scan                                   # perbarui .meru/REPO_MAP.md
+meru plan "Add a small health-check command" # rencana deterministik, tidak mengubah source
+meru build "Add a small health-check command" # plan -> approval -> execute -> verify -> report
+meru diff                                   # diff ter-redaksi dari run terakhir (atau --run ID)
+meru apply                                  # merge worktree run ke branch aktif
+meru clean --all --dry-run                  # lihat worktree Meru yang akan dibersihkan
+meru status                                 # status agent pool, policy, dan worktree/run
 ```
 
-This reports Python, OS, Git, detected languages, verification commands, and
-which coding agents are installed/usable. Fix any warning before continuing.
+Detail penting:
 
-### 4. Basic workflow
+- **`build`**: menampilkan plan dan meminta approval eksplisit sebelum
+  eksekusi. Secara default eksekusi berjalan di **Git worktree terisolasi** dan
+  branch `meru/*`. `--no-worktree` menjalankan di checkout saat ini dan
+  diblokir bila checkout kotor kecuali `--allow-dirty`. `--yes` melewati prompt
+  approval (gunakan hanya setelah meninjau plan).
+- **Verifikasi**: `build` menjalankan `verification_commands` yang dikonfigurasi
+  (atau yang terdeteksi aman), dengan maksimal 2 retry. Bila tidak ada
+  verifikasi yang tersedia, hasil dilaporkan sebagai `success_unverified`, bukan
+  verified success.
+- **`diff`**: menampilkan diff ter-redaksi untuk run terakhir atau `--run ID`;
+  `--stat` menampilkan ringkasan stat.
+- **`apply`**: memeriksa branch aktif (menolak **detached HEAD**), mewajibkan
+  checkout utama bersih, memvalidasi worktree terdaftar dan branch cocok,
+  melakukan auto-commit perubahan worktree bila perlu, lalu merge `--no-ff` ke
+  branch aktif. Setelah sukses, worktree dan branch `meru/*` dihapus kecuali
+  `--keep-worktree`. Prompt konfirmasi memakai teks ter-redaksi; `--yes`
+  melewati prompt.
+- **`clean`**: `meru clean --run ID` atau `meru clean --all` (dengan `--dry-run`
+  untuk melihat target). Hanya worktree terdaftar dan branch `meru/*` yang
+  tervalidasi yang dihapus; branch aktif, branch terproteksi, dan branch
+  non-Meru tidak dihapus.
+- **`status`**: menampilkan agent pool (`READY`/`DISABLED`/`COOLDOWN`/`MISSING`),
+  status policy (`.meru/policy.toml` `loaded` atau `none`, path-nya, serta
+  ringkasan di JSON), serta run dan worktree terakhir. Mendukung `--json`.
+- **Agent pool**: `/agent off <name>` di TUI (atau `disabled_agents` di config)
+  menonaktifkan agent. Mode `auto` fail-closed: agent disabled tidak pernah
+  dieksekusi.
 
-```bash
-meru                                      # interactive home launcher (TTY only)
-meru init                                  # create .meru/config.json + repo map
-meru scan                                  # regenerate .meru/REPO_MAP.md
-meru plan "Add a small health-check command"   # review only, no code changes
-meru build "Add a small health-check command"  # plan -> approve -> execute -> verify
-meru report                                # show the latest run report
+### Commands
+
+| Command | Purpose |
+|---|---|
+| `meru doctor` | Inspect Python, OS, Git, agents, auth, verification |
+| `meru init` | Create `.meru/config.json` and repository metadata |
+| `meru scan` | Generate `.meru/REPO_MAP.md` |
+| `meru plan "<task>"` | Generate a deterministic plan without modifying source |
+| `meru build "<task>"` | Plan, approve, execute, verify, retry, and report |
+| `meru report [--run ID]` | Show the latest or a specific run report |
+| `meru diff [--run ID] [--stat]` | Show the redacted diff for a run |
+| `meru apply [--run ID] [--keep-worktree] [--yes]` | Merge a run worktree into the current branch |
+| `meru clean --run ID \| --all [--dry-run] [--yes]` | Remove Meru worktrees safely |
+| `meru status` | Show agent pool, policy, latest run, and worktree status |
+
+Most commands accept `--json` for machine-readable, redacted output.
+
+### `.meru/policy.toml` — Architecture Firewall
+
+Opsional. Jika file ini ada, Meru memvalidasi aturannya secara ketat dan
+mengevaluasi changed files + diff setelah setiap attempt agent. Pelanggaran
+menggagalkan attempt dan masuk ke laporan/retry context.
+
+```toml
+# .meru/policy.toml — Architecture Firewall (opsional)
+frozen_paths = ["app/", "legacy/", "docs/spec"]
+max_files_changed = 10
+max_diff_lines = 500
+
+# Modul Python yang tidak boleh diimpor oleh file yang diubah
+forbid_imports = ["subprocess"]  # contoh; sesuaikan dengan proyek
+
+# [prefix_sumber, modul_terlarang]
+forbid_cross_imports = [["meru", "app"]]
 ```
 
-Running `meru` with no subcommand on an interactive terminal opens a home screen
-with the `MERU` banner, detected adapters (`READY`/`MISSING`), the active repo
-and branch, and a prompt. Type a task to run the active mode, or use slash
-commands: `/agent`, `/mode`, `/doctor`, `/scan`, `/report`, `/clear`, `/help`,
-`/exit`. When stdin/stdout is not a TTY (or `--json` is used), `meru` prints
-`--help` and exits 0 instead of starting a loop.
+Catatan jujur: `policy.toml` memakai `tomllib` dari stdlib sehingga memerlukan
+**Python 3.11+** saat file policy benar-benar dimuat. Proyek Python 3.10 tetap
+bisa memakai core Meru tanpa file policy.
 
-`doctor`, `init`, `scan`, `plan`, and `report` work without a provider.
-`build` requires OpenCode or Copilot CLI, installed and authenticated.
+### `.meru/config.json` dan `verification_commands`
 
-### 5. Approval and worktree safety
+Contoh untuk proyek Python:
 
-- `build` displays the plan and waits for explicit approval. `--yes` exists for
-  automation, but review the plan first.
-- By default, execution happens in an isolated Git worktree/branch. Meru never
-  commits, merges, or deletes that worktree; review the changes and merge them
-  yourself.
-- `--no-worktree` runs in the current checkout. A dirty checkout is blocked
-  unless you pass `--allow-dirty`.
-- If verification was not performed, the result is reported as
-  `success_unverified`, never as verified success.
+```json
+{
+  "use_worktree": true,
+  "allow_agent_shell": false,
+  "max_retries": 2,
+  "agent_timeout_seconds": 900,
+  "verification_commands": [
+    ["python", "-m", "pytest", "-q"]
+  ],
+  "disabled_agents": []
+}
+```
 
-### 6. Troubleshooting
+Contoh untuk proyek Node:
+
+```json
+{
+  "use_worktree": true,
+  "allow_agent_shell": false,
+  "verification_commands": [
+    ["npm", "test"]
+  ]
+}
+```
+
+`verification_commands` wajib berupa array argumen, bukan shell string. Untuk
+proyek Node, `package.json` `scripts.test` dianggap input yang dikontrol repo dan
+tidak dijalankan otomatis kecuali Anda mengaturnya eksplisit
+(`allow_package_json_test_script: true` atau `verification_commands`). Jika tidak
+ada command yang tersedia, run dilaporkan `success_unverified`.
+
+### Fitur keamanan utama
+
+- **Worktree fail-closed**: `build` default di worktree terisolasi; `apply`
+  menolak detached HEAD, checkout utama kotor, worktree tidak terdaftar, branch
+  tidak cocok, dan branch terproteksi; `clean` memvalidasi worktree + branch dan
+  hanya menghapus branch `meru/*`; path symlink/escape ditolak.
+- **`SecretRedactor`**: meredaksi pola secret yang dikenal (API key, token,
+  private key, nilai env sensitif) secara best-effort dari output CLI/JSON/TUI
+  yang melewati redaksi, payload error, dan prompt konfirmasi `apply`/`clean`.
+  Ini bukan jaminan universal: stream agent mentah dengan `--verbose` dan file
+  yang ditulis agent tidak otomatis ter-redaksi.
+- **No default `--yolo`**: adapter menjalankan agent dalam mode headless yang
+  dibatasi; `allow_agent_shell=false` secara default dan shell hanya aktif
+  dengan opt-in eksplisit. Prompt dikirim lewat stdin untuk menghindari masalah
+  argumen `.cmd` di Windows.
+- **Environment bersih**: `safe_subprocess_env` memakai allow-list/prefix
+  environment dan membuang variabel yang terlihat seperti kredensial; modul
+  orchestrator tidak membaca file `.env`. Ini bukan isolasi OS atau jaringan.
+- **Bukan OS sandbox**: agent tetap berjalan dengan izin user dan dapat
+  mengakses network sesuai izin prosesnya. Jangan uji pada repository penuh
+  kredensial nyata.
+
+### Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `meru: command not found` | Run `python -m pip install -e ".[dev]"`, then open a new terminal |
-| `No compatible coding agent` | Install/authenticate OpenCode or Copilot CLI and re-run `meru doctor` |
-| Agent auth `unknown` | Run a real `meru build`; Meru never inspects credential stores |
-| Build blocked by dirty repo | Commit/stash, use the default worktree, or pass `--allow-dirty` |
-| Verification unavailable | Add `verification_commands` to `.meru/config.json` |
+| `meru: command not found` | Jalankan `python -m pip install .` (atau `".[tui]"`), lalu buka terminal baru atau pakai `python -m meru` |
+| `No compatible coding agent` | Pasang/autentikasi `opencode`, `copilot`, atau `cmdc`, lalu jalankan `meru doctor` |
+| Agent auth `unknown` | Jalankan `meru build` untuk konfirmasi; Meru tidak memeriksa credential store |
+| Build blocked dirty checkout | Commit/stash, gunakan default worktree, atau `--no-worktree --allow-dirty` |
+| `apply` ditolak | Pastikan berada di branch aktif (bukan detached HEAD) dan checkout utama bersih |
+| Policy error Python 3.10 | Gunakan Python 3.11+ untuk `policy.toml` atau hapus file policy |
+| Verification unavailable | Tambahkan `verification_commands` di `.meru/config.json` |
+| Symlink tidak bisa dibuat di test Windows | Test symlink di-skip di lingkungan tanpa hak symlink; test non-symlink tetap berjalan |
 
-### 7. Known limitations
+### Known limitations
 
-- **No OS sandbox or network isolation.** The agent runs with your user
-  permissions.
-- Secret filename policy and content-based regex scanning are best-effort, not a
-  guarantee. Do not test on a repository full of real credentials.
-- Rate limits (HTTP 429/quota) are reported but not retried automatically.
-- Real provider E2E on macOS is still a manual alpha step; CI validates install,
-  CLI, diagnostics, and the test suite only.
+- **No OS sandbox or network isolation.** Agent berjalan dengan izin user.
+- Secret filename policy dan content-based regex scanning bersifat best-effort,
+  bukan jaminan.
+- Rate limit (HTTP 429/quota) dilaporkan tetapi tidak di-retry otomatis.
+- `cmdc` dan adapter lain hanya mengklaim mode headless yang terverifikasi;
+  autentikasi dan kualitas hasil tetap bergantung pada CLI/akun Anda.
+- Real provider E2E di macOS masih langkah manual alpha; CI memvalidasi install,
+  CLI, diagnostics, dan test suite.
+
+### Capabilities and status
+
+| Capability | Status |
+|---|---|
+| `doctor`, `init`, `scan`, `plan`, `build`, `report`, `diff`, `apply`, `clean`, `status` | Implemented |
+| Verified OpenCode, GitHub Copilot CLI, dan `cmdc` adapters | Implemented; see table below |
+| Deterministic planning | Implemented (no AI planning model) |
+| Isolated Git worktree execution + `apply`/`clean` lifecycle | Implemented |
+| Agent pool control (`/agent on\|off`, `disabled_agents`) | Implemented |
+| Architecture Firewall (`policy.toml`) | Implemented (Python 3.11+ required) |
+| Verification from real exit codes + bounded retries (max 2) | Implemented |
+| Streaming output, live status, Textual TUI + stdlib fallback | Implemented (`[tui]` optional) |
+| Content-based secret exclusion/redaction | Implemented (best-effort regex) |
+| Rate-limit detection without auto-retry | Implemented |
+| Markdown/JSON reports in `.meru/` | Implemented |
+| OS sandbox / network isolation | **Not implemented** |
+| New providers, multi-agent, GUI, cloud | **Not implemented** |
+
+### Verified agents
+
+Only CLIs whose non-interactive mode was probed locally get an adapter:
+
+| Agent | Status |
+|---|---|
+| OpenCode `v2.3.0` | verified (`run --standalone --agent meru --format json`) |
+| GitHub Copilot CLI `1.0.108` | verified (non-interactive mode with stdin prompt) |
+| Command Code `cmdc` `1.100.3` | verified headless flags (`--print`, `--output-format`, `--skip-onboarding`, `--safe-mode`); auth only confirmed by a real run |
+
+Other installed CLIs are shown by `meru doctor` as “no verified adapter” and
+cannot be selected.
+
+### Further documentation
+
+- [`docs/SETUP.md`](docs/SETUP.md) — Windows/macOS installation and troubleshooting
+- [`docs/FRIEND_TESTING.md`](docs/FRIEND_TESTING.md) — shortest tester workflow
+- [`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md) — historical v0.1.0 validation evidence
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — orchestrator design
+- [`docs/SECURITY.md`](docs/SECURITY.md) — security model and limitations
+- [`docs/POC_RESULTS.md`](docs/POC_RESULTS.md)
 
 ---
 
-## 🚀 What is Meru.ai?
+## 🚀 Original Meru.ai application (`app/`)
 
-**Meru.ai** adalah platform AI assistant **on-demand** dengan sistem **AI Credits** dan model bisnis **pay-as-you-go**.
+The remainder of this README documents the preserved original Meru.ai
+application in `app/`. It is **independent** from `meru/`; the two systems do not
+import each other, and `app/` is frozen for v0.2.0.
 
-Konsepnya sederhana: pengguna tidak harus berlangganan paket AI bulanan ketika mereka hanya membutuhkan AI berkualitas pada waktu tertentu.
+**Meru.ai** adalah platform AI assistant **on-demand** dengan sistem **AI
+Credits** dan model bisnis **pay-as-you-go**.
 
-Meru.ai dirancang untuk membantu mahasiswa, terutama mahasiswa IT, dalam tiga workflow utama:
+Konsepnya sederhana: pengguna tidak harus berlangganan paket AI bulanan ketika
+mereka hanya membutuhkan AI berkualitas pada waktu tertentu.
+
+Meru.ai dirancang untuk membantu mahasiswa, terutama mahasiswa IT, dalam tiga
+workflow utama:
 
 | Mode | Fokus |
 |---|---|
@@ -163,82 +363,31 @@ Meru.ai dirancang untuk membantu mahasiswa, terutama mahasiswa IT, dalam tiga wo
 | 📚 **Research** | Ringkasan, analisis literatur, research gap, perbandingan sumber, dan sintesis |
 | 🎓 **Academic** | Penjelasan konsep, brainstorming, rewriting, dan bantuan belajar |
 
-> **Meru.ai bukan sekadar chatbot.** Tujuannya adalah membangun layanan AI yang terukur, hemat biaya, dan cocok untuk kebutuhan mahasiswa yang penggunaannya tidak selalu setiap hari.
-
----
-
-## 💡 The Idea
-
-Banyak pengguna membutuhkan AI yang kuat **sesekali**, tetapi belum tentu membutuhkan subscription bulanan.
-
-Meru.ai mencoba menjawab kebutuhan tersebut melalui sistem kredit:
-
-```text
-User
-  ↓
-Choose Workflow
-  ↓
-Use AI Credits
-  ↓
-Get AI Assistance
-  ↓
-Pay Only for Usage
-```
+> **Meru.ai bukan sekadar chatbot.** Tujuannya adalah membangun layanan AI yang
+> terukur, hemat biaya, dan cocok untuk kebutuhan mahasiswa yang penggunaannya
+> tidak selalu setiap hari.
 
 ### Core concept
 
 **On-demand AI + Credit-based billing + Student-focused workflows**
 
----
+### Current features
 
-## ✨ Current Features
+- **Coding Mode**: debugging, explain code, code review, refactoring,
+  generate/fix code, root-cause analysis. Sistem tidak boleh mengklaim kode
+  sudah dieksekusi/dites bila belum.
+- **Research Mode**: summarization, literature analysis, research gap and
+  research question brainstorming, source comparison, analysis of
+  user-provided documents/sources. Tidak boleh membuat paper, author, DOI, atau
+  citation palsu.
+- **Academic Mode**: concept explanation, brainstorming, summarization,
+  rewriting, study assistance, problem solving.
 
-### 💻 Coding Mode
+### AI Credit System
 
-Membantu pengguna memahami dan menyelesaikan masalah pemrograman.
-
-- Debugging
-- Explain code
-- Code review
-- Refactoring
-- Generate/fix code
-- Root-cause analysis
-
-Meru.ai juga mengikuti prinsip bahwa sistem **tidak boleh mengklaim kode sudah dieksekusi atau dites apabila memang belum dieksekusi**.
-
-### 📚 Research Mode
-
-Dirancang untuk membantu proses analisis dan sintesis informasi yang diberikan pengguna.
-
-- Summarization
-- Literature analysis
-- Research gap brainstorming
-- Research question brainstorming
-- Source comparison
-- Analysis of user-provided documents/sources
-
-> Research Mode tidak boleh membuat paper, author, DOI, atau citation palsu.
-
-### 🎓 Academic Mode
-
-Untuk kebutuhan belajar dan akademik sehari-hari.
-
-- Concept explanation
-- Brainstorming
-- Summarization
-- Rewriting
-- Study assistance
-- Problem solving
-
----
-
-## 🪙 AI Credit System
-
-Meru.ai menggunakan **AI Credit** sebagai unit billing internal.
-
-Credit bukan representasi langsung token provider. Credit digunakan untuk mengontrol biaya dan menyederhanakan pengalaman pengguna.
-
-### Current simulation
+Meru.ai menggunakan **AI Credit** sebagai unit billing internal. Credit bukan
+representasi langsung token provider; credit digunakan untuk mengontrol biaya
+dan menyederhanakan pengalaman pengguna.
 
 | Workflow | Credit Cost |
 |---|---:|
@@ -248,9 +397,7 @@ Credit bukan representasi langsung token provider. Credit digunakan untuk mengon
 | 🧠 Complex | 5 |
 | 🤖 Hermes | 8–10 *(future placeholder)* |
 
-### Billing principle
-
-Meru.ai menggunakan model **Charge Now, Refund Later**.
+**Billing principle — Charge Now, Refund Later:**
 
 ```text
 Request
@@ -264,115 +411,12 @@ AI Processing
    └── Failure → Refund
 ```
 
-Jadi credit dipotong ketika request di-reserve. Jika proses AI gagal, credit dapat dikembalikan melalui transaksi refund.
+Credit dipotong ketika request di-reserve. Jika proses AI gagal, credit dapat
+dikembalikan melalui transaksi refund.
 
----
-
-## 🏗️ Architecture
-
-Meru.ai saat ini menggunakan pendekatan **modular monolith** untuk menjaga MVP tetap sederhana dan mudah dikembangkan.
-
-```text
-                    ┌──────────────────┐
-                    │      User        │
-                    └────────┬─────────┘
-                             │
-                             ▼
-                    ┌──────────────────┐
-                    │   Application    │
-                    │      Layer       │
-                    └────────┬─────────┘
-                             │
-              ┌──────────────┼──────────────┐
-              ▼              ▼              ▼
-        ┌──────────┐   ┌──────────┐   ┌──────────┐
-        │   User   │   │  Wallet  │   │ Session  │
-        │ Service  │   │ Service  │   │ Service  │
-        └────┬─────┘   └────┬─────┘   └────┬─────┘
-             │              │              │
-             └──────────────┼──────────────┘
-                            ▼
-                     ┌─────────────┐
-                     │  SQLite DB  │
-                     │  WAL Mode   │
-                     └─────────────┘
-```
-
-### Billing flow
-
-```text
-             ┌─────────────────┐
-             │   User Request  │
-             └────────┬────────┘
-                      ▼
-             ┌─────────────────┐
-             │ billing.reserve │
-             └────────┬────────┘
-                      │
-              ┌───────┴────────┐
-              │                │
-          Balance OK       Balance Low
-              │                │
-              ▼                ▼
-       Deduct + Ledger      Reject
-              │
-              ▼
-          AI Request
-              │
-        ┌─────┴─────┐
-        │           │
-      Success     Failure
-        │           │
-        ▼           ▼
-     Settle       Refund
-```
-
----
-
-## 🧱 Project Structure
-
-```text
-app/
-├── core/
-│   ├── config.py
-│   ├── constants.py
-│   ├── logger.py
-│   └── result.py
-│
-├── database/
-│   ├── connection.py
-│   ├── schema.py
-│   └── repositories/
-│       ├── user_repository.py
-│       ├── wallet_repository.py
-│       ├── transaction_repository.py
-│       ├── session_repository.py
-│       └── ai_request_repository.py
-│
-├── services/
-│   ├── user_service.py
-│   ├── wallet_service.py
-│   ├── billing_service.py
-│   ├── session_service.py
-│   └── usage_service.py
-│
-└── ai/
-    └── prompts/
-
- tests/
- main.py
- test_cli.py
- .env.example
- README.md
-```
-
----
-
-## 🗃️ Database
+### Database
 
 Meru.ai menggunakan SQLite dengan **WAL mode** untuk validation MVP.
-
-### Tables
 
 | Table | Purpose |
 |---|---|
@@ -382,21 +426,16 @@ Meru.ai menggunakan SQLite dengan **WAL mode** untuk validation MVP.
 | `sessions` | Context/session pengguna |
 | `ai_requests` | Tracking setiap AI request dan usage |
 
-### Financial invariant
-
-Salah satu prinsip paling penting di Meru.ai:
+**Financial invariant:**
 
 ```text
 wallet.balance == SUM(transactions.amount)
 ```
 
-Setiap perubahan saldo **wajib memiliki transaksi ledger**.
+Setiap perubahan saldo **wajib memiliki transaksi ledger**; wallet tidak boleh
+berubah diam-diam tanpa record transaksi.
 
-Wallet tidak boleh berubah secara diam-diam tanpa record transaksi.
-
----
-
-## 🔐 ServiceResult Contract
+### ServiceResult contract
 
 Semua service menggunakan contract yang sama:
 
@@ -409,8 +448,6 @@ class ServiceResult:
     data: dict | None = None
 ```
 
-### Result codes
-
 | Code | Meaning |
 |---|---|
 | `success` | Operasi berhasil |
@@ -420,322 +457,106 @@ class ServiceResult:
 | `not_found` | Data tidak ditemukan |
 | `error` | Database/internal error |
 
-Caller menggunakan **`result.code`**, bukan melakukan parsing terhadap `result.message`.
+Caller menggunakan **`result.code`**, bukan melakukan parsing terhadap
+`result.message`.
 
----
+### Idempotency
 
-## 🔁 Idempotency
+Operasi penting aman terhadap request yang dikirim ulang. Contoh: topup dengan
+`reference_id` yang sama menghasilkan `already_processed` dan tidak menambah
+saldo. Identity keys utama: `reference_id` pada `transactions` dan `request_id`
+pada `ai_requests`. Tujuannya mencegah double charge, double refund, dan double
+top-up.
 
-Meru.ai dirancang agar operasi penting aman terhadap request yang dikirim ulang.
+### Architecture
 
-Contoh:
+Meru.ai memakai pendekatan **modular monolith**:
+
+- Application layer → User, Wallet, dan Session services.
+- Service layer → SQLite DB (WAL mode) dan billing flow
+  `reserve → success / failed / refunded`.
+- Billing flow: `billing.reserve` → Balance OK / Balance Low → Deduct +
+  Ledger / Reject → AI Request → Settle / Refund.
+
+### Project structure (`app/` and repository)
 
 ```text
-Topup dengan reference_id yang sama
-            ↓
-     already_processed
-            ↓
- Tidak ada saldo tambahan
+app/
+├── core/          # config, constants, logger, result
+├── database/      # connection, schema, repositories
+├── services/      # user, wallet, billing, session, usage
+└── ai/            # prompts and adapters
+meru/              # local guarded coding-agent orchestrator (v0.2.0)
+tests/             # tests for app + meru
+docs/              # setup, architecture, security, validation
+legacy/            # historical reference only
 ```
 
-Identity keys utama:
-
-- `reference_id` pada `transactions`
-- `request_id` pada `ai_requests`
-
-Tujuannya untuk mencegah double charge, double refund, dan double top-up.
-
----
-
-## 🧪 Testing
-
-The repository test suite covers the original application and the orchestrator.
+### Original application testing
 
 ```bash
-python -m pytest -q
+python -m pytest -q      # full repository test suite
+python test_cli.py       # manual sanity check for the original app
 ```
 
-`pytest` collects from `tests/` (configured in `pyproject.toml`). Orchestrator
-tests use fake adapters, so the suite passes without an external coding-agent CLI
-or provider credentials.
+`pytest` collects from `tests/`. Orchestrator tests use fake adapters and do not
+call paid AI APIs or start the Discord bot. Historical v0.1.0 validation
+evidence from a local run (Windows, Python 3.11.15) is recorded in
+[`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md); it is
+not v0.2.0 validation evidence.
 
-Manual sanity check for the original application:
-
-```bash
-python test_cli.py
-```
-
-Current local result (Windows, Python 3.11.15): see
-[`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md).
-
----
-
-## 🛠️ Tech Stack
+### Tech stack
 
 | Layer | Technology |
 |---|---|
 | Language | Python 3.10+ |
-| Database | SQLite |
-| Database Mode | WAL |
+| Database | SQLite (WAL mode) |
 | Testing | pytest |
-| Bot | Discord.py 2.x *(Sprint 3)* |
-| AI Provider | OpenRouter *(Sprint 2)* |
-| Agent | Hermes *(Phase 2)* |
+| Bot | Discord.py 2.x |
+| AI Provider | OpenRouter |
+| Orchestrator | Python stdlib + optional Textual TUI |
 
----
-
-## 🗺️ Roadmap
-
-### ✅ Sprint 1 — Foundation + Core
-
-- [x] Project foundation
-- [x] Configuration
-- [x] SQLite schema
-- [x] Repository layer
-- [x] Service layer
-- [x] Atomic billing
-- [x] Idempotency
-- [x] ServiceResult contract
-- [x] Test suite
-
-### ✅ Sprint 2 — AI Layer + OpenRouter
-
-- [x] `AIClient` interface
-- [x] OpenRouter adapter
-- [x] AI router
-- [x] Usage/token tracking
-- [x] Coding prompt
-- [x] Research prompt
-- [x] Academic prompt
-- [x] End-to-end AI billing flow
-
-### ✅ Sprint 3 — Discord Bot
-
-- [x] Discord client
-- [ ] `/ask`
-- [x] `/mode`
-- [x] `/clear`
-- [x] `/balance`
-- [ ] `/history`
-- [ ] Admin `/addsaldo`
-
-### ⏳ Sprint 4 — Security + Testing
-
-- [ ] Rate limiting
-- [ ] Input validation
-- [ ] Admin whitelist
-- [ ] Audit logging
-- [ ] Extended integration testing
-
-### ⏳ Sprint 5 — Product Validation
-
-- [ ] 10–20 testers
-- [ ] Feedback collection
-- [ ] Usage analytics
-- [ ] Manual payment validation
-- [ ] Repeat purchase testing
-
-### 🔮 Phase 2 — Agentic AI
-
-- [ ] Hermes integration
-- [ ] Agent workflow
-- [ ] Agent cost tracking
-- [ ] More complex research workflows
-
----
-
-## 🎯 Product Direction
-
-Meru.ai tidak dibangun untuk menjadi "AI yang bisa melakukan semuanya".
-
-Fokus awalnya adalah:
-
-> **Memberikan bantuan AI yang berguna, terukur, dan affordable untuk kebutuhan mahasiswa.**
-
-Produk akan berkembang berdasarkan penggunaan nyata, bukan sekadar menambah fitur sebanyak mungkin.
-
----
-
-## 📌 Development Principles
-
-Meru.ai mengikuti beberapa prinsip utama selama development:
-
-1. **Business logic stays in services.**
-2. **Repositories handle data access, not business decisions.**
-3. **Financial operations must be atomic.**
-4. **No negative wallet balance.**
-5. **Every balance mutation requires a ledger transaction.**
-6. **Idempotency is a feature, not an error.**
-7. **Tests are part of the feature, not an afterthought.**
-8. **Do not over-engineer before product validation.**
-
----
-
-## 👨‍💻 Development Status
+### Development status (original app)
 
 ```text
-Current release: v0.1.0
-Application:     Original app preserved; existing test suite passes
-Orchestrator:    POC under external testing (OpenCode + Copilot adapters)
+Current release: v0.2.0
+Application:     Original app preserved and frozen; existing test suite passes
+Orchestrator:    v0.2.0 local guarded coding-agent orchestrator (OpenCode + Copilot + cmdc)
 Windows:         Validated locally + CI
 macOS:           Validated through CI (install, CLI, tests, doctor)
 ```
 
----
+### Roadmap (original app)
 
-## 🧭 Local Coding-Agent Orchestrator (POC)
+- ✅ Sprint 1 — Foundation, SQLite schema, repository/service layers, atomic
+  billing, idempotency, ServiceResult contract, test suite.
+- ✅ Sprint 2 — AI layer, OpenRouter adapter, AI router, usage tracking, coding
+  /research/academic prompts, end-to-end AI billing flow.
+- ✅ Sprint 3 — Discord bot client, `/mode`, `/clear`, `/balance` (pending:
+  `/ask`, `/history`, admin `/addsaldo`).
+- ⏳ Sprint 4 — Security + testing: rate limiting, input validation, admin
+  whitelist, audit logging, extended integration testing.
+- ⏳ Sprint 5 — Product validation: testers, feedback collection, usage
+  analytics, manual payment validation, repeat purchase testing.
+- 🔮 Phase 2 — Hermes integration, agent workflow, agent cost tracking, more
+  complex research workflows.
 
-Di samping aplikasi Meru.ai, repository ini berisi POC **local-first coding-agent
-orchestrator** di package `meru/`. Orchestrator ini mengoordinasikan CLI coding
-agent yang sudah terpasang di mesin (bukan agent bawaan atau tiruan).
+### Development principles
 
-Fitur utama:
-
-- Deteksi agent yang benar-benar terpasang dan terverifikasi.
-- Planner deterministik yang jujur (tidak memanggil model AI untuk planning).
-- Eksekusi di Git worktree terisolasi secara default.
-- Approval eksplisit sebelum eksekusi.
-- Verifikasi dari exit code command nyata, dengan maksimal 2 retry.
-- Streaming output agent + live status line (tanpa terminal freeze).
-- CLI hierarchy: PREPARE / PLAN & APPROVAL / EXECUTE & VERIFY / SUMMARY.
-- Content-based secret scanning sebelum file masuk context agent.
-- Rate-limit detection (HTTP 429 / quota) tanpa retry loop otomatis.
-- Laporan Markdown/JSON di `.meru/`.
-- Batas workspace, exclusion secret, environment filtering, timeout, dan output limit.
-
-### Installation
-
-```bash
-# Windows PowerShell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
-
-# macOS Terminal
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
-```
-
-Full prerequisites and troubleshooting:
-[`docs/SETUP.md`](docs/SETUP.md).
-
-### Quick start
-
-```bash
-# from the repository root
-meru doctor
-meru init
-meru scan
-meru plan "Create a small CLI command"
-meru build "Create a small CLI command"   # needs an installed provider
-meru report
-
-# equivalent fallback if the console script is not on PATH
-python -m meru doctor
-```
-
-`doctor`, `init`, `scan`, `plan`, and `report` work without a provider.
-`build` requires OpenCode or GitHub Copilot CLI, installed and authenticated by
-the tester using the provider's official instructions. Meru does not bundle
-credentials or proxy an account.
-
-`build` meminta approval interaktif. Gunakan `--yes` hanya setelah meninjau plan,
-dan `--no-worktree` hanya jika memang ingin mengeksekusi di checkout saat ini
-(checkout kotor akan diblokir kecuali `--allow-dirty`).
-
-### Commands
-
-| Command | Purpose |
-|---|---|
-| `meru doctor` | Inspect Python, OS, Git, agents, auth, and verification commands |
-| `meru init` | Create `.meru/config.json` and repository metadata |
-| `meru scan` | Generate `.meru/REPO_MAP.md` |
-| `meru plan "<task>"` | Generate a deterministic plan without modifying source |
-| `meru build "<task>"` | Plan, approve, execute, verify, retry, and report |
-| `meru report [--run ID]` | Show the latest or a specific run report |
-
-### Configuration
-
-`.meru/config.json` (created by `meru init`):
-
-```json
-{
-  "use_worktree": true,
-  "allow_agent_shell": false,
-  "max_retries": 2,
-  "agent_timeout_seconds": 900,
-  "verification_commands": [
-    ["python", "-m", "pytest", "-q"]
-  ]
-}
-```
-
-Verification commands must be argument arrays, not shell strings. When no
-verification command is available, the run is reported as `success_unverified`,
-never as a verified success.
-
-### Capabilities and status
-
-| Capability | Status |
-|---|---|
-| `doctor`, `init`, `scan`, `plan`, `build`, `report` | Implemented |
-| Verified OpenCode adapter | Implemented, locally tested |
-| Verified GitHub Copilot CLI adapter | Implemented, locally tested |
-| Deterministic planning | Implemented (no AI planning model) |
-| Isolated Git worktree execution | Implemented, default |
-| Verification from real exit codes | Implemented |
-| Bounded retries (max 2) | Implemented |
-| Streaming subprocess output + live status | Implemented |
-| Interactive launcher with slash commands | Implemented (TTY only) |
-| Live 1-line spinner + `[MM:SS]` clock | Implemented |
-| Content-based secret exclusion before context | Implemented (best-effort regex) |
-| Rate-limit detection without auto-retry | Implemented |
-| Markdown/JSON reports in `.meru/` | Implemented |
-| Workspace/secret/environment controls | Implemented, adapter-level |
-| OS sandbox / network isolation | **Not implemented** |
-| New providers, multi-agent, GUI, cloud | **Not implemented** |
-
-### Verified agents
-
-Only CLIs whose non-interactive mode was probed locally get an adapter:
-
-| Agent | Status |
-|---|---|
-| OpenCode `v2.3.0` | verified (`run --standalone --agent meru --format json`) |
-| GitHub Copilot CLI `1.0.108` | verified (non-interactive mode with stdin prompt) |
-
-Other installed CLIs are shown by `meru doctor` as “no verified adapter” and
-cannot be selected.
-
-### Security notes
-
-- Default `allow_agent_shell=false`: shell is denied by the adapter.
-- Web tools, external directories, subagents, and secret paths are denied.
-- Prompts are sent over stdin to avoid Windows `.cmd` argument truncation.
-- Agent processes are **not** OS-sandboxed; see the limitations document.
-- Use a disposable Git repository without secrets.
-- Review the isolated worktree/branch and report before merging.
-
-Read more:
-
-- [`docs/SETUP.md`](docs/SETUP.md) — Windows/macOS installation
-- [`docs/FRIEND_TESTING.md`](docs/FRIEND_TESTING.md) — shortest tester workflow
-- [`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md) — what was actually validated
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- [`docs/SECURITY.md`](docs/SECURITY.md)
-- [`docs/POC_RESULTS.md`](docs/POC_RESULTS.md)
-
-Test status and exact commands are recorded in
-[`docs/CROSS_PLATFORM_VALIDATION.md`](docs/CROSS_PLATFORM_VALIDATION.md).
+1. Business logic stays in services.
+2. Repositories handle data access, not business decisions.
+3. Financial operations must be atomic.
+4. No negative wallet balance.
+5. Every balance mutation requires a ledger transaction.
+6. Idempotency is a feature, not an error.
+7. Tests are part of the feature, not an afterthought.
+8. Do not over-engineer before product validation.
 
 ---
 
 ## 📄 License
 
-Belum ditentukan.
+Belum ditentukan. Metadata paket saat ini memakai `LicenseRef-Proprietary`.
 
 ---
 

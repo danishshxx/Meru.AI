@@ -157,7 +157,15 @@ def validate_branch_name(branch: str) -> str:
     """Validate a report branch name against unsafe Git merge inputs."""
     if not isinstance(branch, str):
         raise WorktreeLifecycleError("Worktree branch name is missing.")
-    text = branch.strip()
+    if branch != branch.strip():
+        raise WorktreeLifecycleError(
+            "Worktree branch name must not have leading or trailing whitespace."
+        )
+    if any(ord(char) < 32 or ord(char) == 127 for char in branch):
+        raise WorktreeLifecycleError(
+            "Worktree branch name must not contain control characters."
+        )
+    text = branch
     if not text or len(text) > 200:
         raise WorktreeLifecycleError("Worktree branch name is invalid.")
     if text.startswith("-") or ".." in text or "@{" in text:
