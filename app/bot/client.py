@@ -55,9 +55,13 @@ class MeruBot(commands.Bot):
         """
         from app.bot.commands.start import StartCommand
         from app.bot.commands.balance import BalanceCommand
+        from app.bot.commands.mode import ModeCommand
+        from app.bot.commands.clear import ClearCommand
 
         await self.add_cog(StartCommand(self))
         await self.add_cog(BalanceCommand(self))
+        await self.add_cog(ModeCommand(self))
+        await self.add_cog(ClearCommand(self))
         logger.info("MeruBot setup_hook — command cogs loaded.")
 
     async def on_ready(self) -> None:

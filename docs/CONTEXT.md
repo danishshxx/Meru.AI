@@ -8,25 +8,41 @@
 
 ## Status Saat Ini
 
-**Sprint 2 — AI Layer + OpenRouter** ✅ CLOSED
+**Branch aktif:** `alpha/friend-testing-2026-12-03` (HEAD `9bb6a1c`)
 
-- 173/173 pytest PASS
-- Tag: `v0.2.0-sprint2`
-- Semua kontrak LOCKED (ServiceResult, billing state machine, DB schema)
+- **Sprint 1 — Foundation + Core** ✅ DONE.
+- **Sprint 2 — AI Layer + OpenRouter** ✅ DONE.
+- **Sprint 3 — Discord Bot** ✅ DONE: `/start`, `/balance`, `/mode`, `/clear`
+  sudah diimplementasi dan diuji.
+- **Local coding-agent orchestrator (`meru/`)** ✅ POC siap alpha.
+- **TUI launcher + live 1-line UX** ✅ Interactive home screen, slash commands,
+  live status line (Windows-local verification only).
+- **Test suite:** 376 passed (257 test aplikasi + 119 test orchestrator).
+- **CI:** Windows & macOS × Python 3.11/3.12 hijau pada commit `9bb6a1c`
+  (GitHub Actions run `47154415097`).
+- Semua kontrak LOCKED (ServiceResult, billing state machine, DB schema) tetap utuh.
+- `main` masih di `ba4d9e9`; seluruh perubahan alpha hanya ada di branch di atas.
 
 ---
 
 ## Tech Stack
 
-- Language: Python 3.10+
-- Framework: Discord.py 2.x (Sprint 3, belum diimplementasi)
+- Language: Python 3.10+ (CI: 3.11 & 3.12)
+- Framework: Discord.py 2.x (Sprint 3 selesai)
 - Database: SQLite (WAL mode, 5 tabel)
 - AI Engine: OpenRouter (async, httpx.AsyncClient)
 - Testing: pytest + httpx.MockTransport (no live API)
+- Orchestrator (`meru/`): Python standard library only; memanggil CLI coding
+  agent lokal (OpenCode / GitHub Copilot CLI)
 
 ---
 
 ## Arsitektur Folder
+
+Repo ini berisi **dua sistem** yang berdampingan dan tidak saling bergantung.
+Jangan mencampur keduanya.
+
+### `app/` — Produk Meru.ai (Discord bot + billing + AI layer)
 
 ```
 app/
@@ -45,13 +61,72 @@ app/
 │   ├── billing_service.py    # reserve/settle/refund ← CRITICAL
 │   ├── session_service.py
 │   └── usage_service.py
-└── ai/                  # AI layer (Sprint 2)
-    ├── base.py          # AIClient ABC, AIResponse, typed exceptions
-    ├── client.py        # OpenRouter adapter (secret-safe)
-    ├── router.py        # workflow → model/prompt + validate_input
-    ├── tracker.py       # orchestrator
-    └── prompts/         # coding, research, academic
+├── ai/                  # AI layer (Sprint 2)
+│   ├── base.py          # AIClient ABC, AIResponse, typed exceptions
+│   ├── client.py        # OpenRouter adapter (secret-safe)
+│   ├── router.py        # workflow → model/prompt + validate_input
+│   ├── tracker.py       # orchestrator
+│   └── prompts/         # coding, research, academic
+└── bot/                 # Discord layer (Sprint 3)
+    ├── client.py
+    └── commands/        # start, balance, mode, clear
 ```
+
+### `meru/` — Local Coding-Agent Orchestrator (tooling, stdlib-only)
+
+```
+meru/
+├── __main__.py          # python -m meru
+├── cli.py               # doctor / init / scan / plan / build / report
+├── config.py            # .meru/config.json + env overrides
+├── adapters/            # opencode, copilot, registry, base
+├── core/                # models, exceptions, logger, redaction, events
+├── orchestration/       # orchestrator, executor (streaming), planner, verifier, retry, rate_limit
+├── reporting/           # report_generator (Markdown + JSON)
+├── ui/                  # console theme, live status, summary (stdlib only)
+└── workspace/           # scanner, context, protection, git_utils, secret_content
+```
+
+`meru/` mengoordinasikan CLI coding agent yang sudah terpasang di mesin. Ia
+tidak memanggil cloud API dan tidak bergantung pada `app/`.
+
+### CLI commands (`meru`)
+
+| Command | Fungsi |
+|---|---|
+| `meru doctor` | Inspeksi Python, OS, Git, agent, auth, dan verification command |
+| `meru init` | Membuat `.meru/config.json` + metadata repository |
+| `meru scan` | Membuat `.meru/REPO_MAP.md` |
+| `meru plan "<task>"` | Membuat plan deterministik tanpa mengubah source |
+| `meru build "<task>"` | Plan → approval → execute → verify → retry → report |
+| `meru report [--run ID]` | Menampilkan report terakhir atau run tertentu |
+
+Semua command mendukung `--json` (output JSON murni di stdout) dan `--verbose`
+(output agent detail). Warna mengikuti TTY dan `NO_COLOR`.
+
+### Interactive launcher (`meru` tanpa argumen)
+
+Pada terminal interaktif (TTY), `meru` tanpa subcommand membuka home screen:
+
+- Banner `MERU` (fallback ASCII penuh pada terminal non-UTF seperti cp1252).
+- Metadata `#`: versi, adapter terdeteksi dengan badge `READY`/`MISSING`,
+  nama repo dan branch aktif.
+- Kotak prompt dengan aksen vertikal kiri (`┃`, ASCII `|`) berisi Mode, Agent,
+  dan Verify command.
+- Slash commands: `/agent`, `/mode`, `/doctor`, `/scan`, `/report`, `/clear`,
+  `/help`, `/exit`. Teks biasa dijalankan sesuai mode aktif (`plan`/`build`);
+  mode `build` tetap meminta approval eksplisit.
+- Non-TTY atau `--json`: tidak pernah masuk loop interaktif, hanya mencetak
+  `--help` lalu exit 0. Ini menjaga scripting dan CI tetap aman.
+
+### Live status line
+
+Saat scan, eksekusi agent, dan verifikasi, Meru menampilkan satu baris status
+yang ditulis ulang di tempat (`\r`) berisi spinner ASCII, ringkasan aktivitas
+terbaru, dan jam `[MM:SS]`. Output `opencode --format json` diringkas menjadi
+aktivitas (`reading meru/cli.py`, `received N tokens`); copilot dan verifikasi
+memakai baris terakhir yang dipotong rapi. `--verbose` menonaktifkan penimpaan
+dan menampilkan stream mentah.
 
 ---
 
@@ -181,22 +256,73 @@ MERU_RATE_LIMIT_COOLDOWN_SECONDS=10
 
 ## Test Suite
 
-| File | Count |
-|---|---|
-| test_ai_client.py | 33 |
-| test_ai_prompt.py | 13 |
-| test_ai_router.py | 24 |
-| test_ai_tracker.py | 28 |
-| test_billing_service.py | 19 |
-| test_security.py | 10 |
-| test_session_service.py | 10 |
-| test_usage_service.py | 10 |
-| test_user_service.py | 6 |
-| test_wallet_service.py | 10 |
-| test_integration_flow.py | 10 |
-| **TOTAL** | **173** |
+Total saat ini: **376 passed** (257 test aplikasi + 119 test orchestrator), plus
+1 warning deprecation `audioop` dari `discord.py` (pre-existing, bukan bug kita).
 
-Semua mock — no live API call.
+| Kelompok | Jumlah |
+|---|---|
+| Test aplikasi (`tests/*.py`) | 257 |
+| Test orchestrator (`tests/orchestrator/`) | 119 |
+| **TOTAL** | **376** |
+
+Semua test memakai mock/fake — tidak ada live API call dan tidak menyalakan bot
+Discord. CI menjalankan suite yang sama di Windows & macOS × Python 3.11/3.12.
+
+Cakupan tambahan orchestrator: streaming subprocess (stdout/stderr concurrent,
+timeout, output limit, stdin, cleanup), rendering CLI (TTY/non-TTY/NO_COLOR/
+ASCII/summary), event orchestration, deteksi rate limit, content-based
+secret scanning beserta regression false-positive, interactive launcher
+(parsing slash command, non-TTY fallback, degradasi encoding cp1252), dan
+live 1-line formatter (clock `[MM:SS]`, truncation, parsing aktivitas opencode).
+
+---
+
+## Security Model & Limitations
+
+- **Bukan OS sandbox.** Agent berjalan dengan otoritas user host. Meru hanya
+  membatasi tool permission di level adapter dan workspace path.
+- **Secret filename policy** (`is_secret_file`) tetap berlaku: `.env`, key,
+  credential store, dan direktori sensitif tidak pernah dibaca.
+- **Content-based secret scanning** berjalan sebelum file masuk context agent.
+  File yang terdeteksi dikeluarkan; laporan hanya memuat path + kategori.
+- **Regex scanning bersifat best-effort**, bukan jaminan semua secret terdeteksi.
+  Ia tidak menggantikan secret manager, credential rotation, atau isolasi OS.
+- **Tidak ada provider pool / round-robin.** Rate limit (HTTP 429, quota) hanya
+  diberi warning dan tidak di-retry otomatis.
+- Output agent dan report diredaksi dengan pola credential yang dikenal, tetapi
+  redaksi juga best-effort.
+- Worktree tidak di-merge atau dihapus otomatis; review manusia tetap wajib.
+
+---
+
+## Alpha Release Scope
+
+Alpha ini mencakup:
+
+- Instalasi editable resmi (`python -m pip install -e ".[dev]"`).
+- Windows dan macOS (CI) untuk install, CLI, diagnostics, dan test suite.
+- `doctor`, `init`, `scan`, `plan`, `build`, `report`.
+- OpenCode dan GitHub Copilot CLI adapter yang sudah diverifikasi.
+- Worktree isolation, approval eksplisit, verifikasi dari exit code, retry maks. 2.
+- CLI UX dengan PREPARE / PLAN & APPROVAL / EXECUTE & VERIFY / SUMMARY.
+- Interactive home launcher (`meru` tanpa argumen pada TTY) dengan slash commands.
+- Streaming output, live 1-line status (spinner + elapsed), dan anti-freeze.
+- Content-based secret exclusion sebelum context delivery.
+- Laporan Markdown + JSON di `.meru/`.
+
+Di luar scope alpha: GUI, cloud relay, multi-agent orchestration, provider pool,
+dan jaminan keamanan tingkat produksi.
+
+---
+
+## Deferred v0.2 Roadmap
+
+- macOS real-provider E2E (bukan hanya CI install/test).
+- Security hardening lanjutan dan rate limiting tingkat aplikasi (Sprint 4).
+- Worktree garbage collection.
+- Adapter/provider baru setelah probe non-interactive mode.
+- Opsi retry manual setelah rate limit, tanpa loop otomatis.
+- Peningkatan heuristik secret scanning dan false-positive tuning.
 
 ---
 
@@ -221,94 +347,40 @@ Semua mock — no live API call.
 
 ## Roadmap
 
-| Sprint | Scope | Status |
+| Sprint / Area | Scope | Status |
 |---|---|---|
 | 1 | Foundation + Core | ✅ v0.1.0-sprint1 |
 | 2 | AI Layer + OpenRouter | ✅ v0.2.0-sprint2 |
-| 3 | Discord Bot | ⬜ |
+| 3 | Discord Bot (`/start`, `/balance`, `/mode`, `/clear`) | ✅ selesai + tested |
+| — | Local coding-agent orchestrator (`meru/`) | ✅ POC alpha |
+| — | Streaming execution, CLI UX, content secret scan | ✅ alpha stabilization |
 | 4 | Security hardening production | ⬜ |
 | 5 | Validation (10-20 testers) | ⬜ |
 | Phase 2 | Hermes Agent integration | ⬜ |
-```
 
 ---
 
-## 🧪 Verify + Commit
+## 🧪 Verifikasi
 
 ```powershell
-# Verify file ada
-Test-Path docs/CONTEXT.md
-Get-Content docs/CONTEXT.md | Select-Object -First 5
+# Install editable resmi — ini yang membuat console script `meru` tersedia
+python -m pip install -e ".[dev]"
 
 # Full verify
-pytest -q
+python -m pytest -q          # harapan: 331 passed
+meru doctor                  # Python, OS, Git, agent, command verifikasi
+python -m meru doctor        # fallback jika console script belum di PATH
 git diff --check
 git status
 ```
 
-**Expected:**
-- `Test-Path`: `True`
-- `173 passed`
-- `git status`: 2 modified (`test_cli.py`, `README.md`) + 2 untracked (`docs/CONTEXT.md`, `docs/sprint2_closing.md`)
+**Perilaku git yang benar:** jangan commit, push, merge, switch branch, reset,
+clean, atau membuat tag tanpa instruksi eksplisit dari manager. Jangan pernah
+memakai `git add .` atau `git add -A`.
 
-**Stage + commit semua 4 file:**
-
-```powershell
-git add test_cli.py README.md docs/CONTEXT.md docs/sprint2_closing.md
-
-git status
-```
-
-**Expected staging:** 4 file.
-
-```powershell
-git commit -m "chore(sprint2): close AI layer + OpenRouter sprint" -m "What:
-- test_cli.py: rewrite untuk demo Sprint 2 (mock & live mode).
-  * Mock mode default (MockAIClient offline, no API key).
-  * Live mode via --live (manual, di luar pytest).
-  * Flow: register → topup idempotency → tracker (coding/research)
-    → duplicate request → invalid input → ledger audit → history.
-- README.md: Sprint 2 status, arsitektur AI layer, billing model,
-  workflow modes, security notes, testing strategy, roadmap.
-- docs/CONTEXT.md: full project handoff untuk AI assistant.
-  * Kontrak LOCKED (ServiceResult, billing state machine, schema).
-  * Arsitektur AI layer (base/client/router/tracker/prompts).
-  * Konfigurasi .env lengkap.
-  * Test suite breakdown (11 file, 173 test).
-  * Aturan AI assistant (14 poin).
-- docs/sprint2_closing.md: Sprint 2 acceptance checklist.
-  * DONE: Architecture, Security, Billing, Testing, Cost.
-  * DEFERRED: rate limiting, prompt injection hard defense,
-    admin authorization, user isolation, requirements.txt cleanup.
-
-Why:
-- Sprint 2 CLOSED setelah Commit 1-7 dengan 173/173 test PASS.
-- Dokumentasi untuk handoff ke developer/AI assistant berikutnya.
-- CLI demo memudahkan verifikasi manual tanpa setup Discord.
-
-Impact:
-- Sprint 2: AI Layer + OpenRouter CLOSED (v0.2.0-sprint2).
-- Zero production code changes (docs + demo only).
-- Sprint 1 contracts LOCKED tetap utuh.
-- Sprint 3 (Discord Bot) siap dimulai."
-```
-
-**Push + Tag:**
-
-```powershell
-git push
-
-git tag -a v0.2.0-sprint2 -m "Sprint 2: AI Layer + OpenRouter CLOSED (173/173 tests pass)"
-
-git push origin v0.2.0-sprint2
-```
-
-**Verify:**
-
-```powershell
-git log --oneline -3
-git tag -l "v0.2.0*"
-git show --stat HEAD
-```
+Jika `meru` tidak dikenali (PowerShell `CommandNotFoundException`), jalankan
+`python -m pip install -e ".[dev]"` dari root repo. Akarnya adalah project belum
+di-install editable ke venv — bukan bug entry point. `python -m meru ...` juga
+bekerja dari root tanpa mengandalkan console script.
 
 ---

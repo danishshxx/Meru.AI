@@ -233,7 +233,7 @@ def test_balance_does_not_accept_user_id_kwarg():
 # COMMAND REGISTRATION
 # ============================================================
 def test_balance_command_registered_after_setup_hook():
-    """Setelah setup_hook, tree punya /start + /balance."""
+    """Setelah setup_hook, tree punya /start, /balance, /mode, /clear."""
     from app.bot.client import create_bot
 
     bot = create_bot()
@@ -242,8 +242,11 @@ def test_balance_command_registered_after_setup_hook():
     names = sorted(c.name for c in bot.tree.get_commands())
     assert "start" in names
     assert "balance" in names
-    # Hanya 2 command — tidak ada yang nyasar
-    assert names == ["balance", "start"], f"Unexpected commands: {names}"
+    assert "mode" in names
+    assert "clear" in names
+    # Eksplisit assert semua command yang diharapkan
+    assert names == ["balance", "clear", "mode", "start"], \
+        f"Unexpected commands registered: {names}"
 
 
 def test_cog_class_exists():
